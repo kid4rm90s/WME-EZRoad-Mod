@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         WME EZRoad Mod Beta
 // @namespace    https://greasyfork.org/users/1087400
-// @version      2.7.8.1
+// @version      2.7.8.2
 // @description  Easily update roads
 // @author       https://greasyfork.org/en/users/1087400-kid4rm90s
 // @include 	   /^https:\/\/(www|beta)\.waze\.com\/(?!user\/)(.{2,6}\/)?editor.*$/
@@ -30,11 +30,13 @@
 
 (function main() {
   ('use strict');
-  const updateMessage = `<strong>Version 2.7.8.0 - 2026-12-06:</strong><br>
-    - Migrated to WME SDK <code>mode: 'async'</code> across all SDK modules (DataModel, Editing, Map, Shortcuts, State, Sidebar) ahead of WME's async store transition.<br>
-    - Fixed bootstrap ready-state check (<code>State.isReady()</code>) and segment change event listener model name (<code>segments</code>).<br>
+  const updateMessage = `<strong>Version 2.7.8.2 - 2026-12-06:</strong><br>
+   - Migrated to WME SDK <code>mode: 'async'</code> across all SDK modules ahead of WME's async store transition.<br>
     - Motorbike-only restriction now applies to all selected segments (instead of only the first), preserves restriction <code>timeFrames</code>, and awaits completion in Quick Update.<br>
     - Added safe autosave &amp; edit-permission guards across write paths, fixed geometry tooltip rounding, fixed HRCS max lock cap, and optimized segment length/connection checks.<br><br>
+    - Redesigned the sidebar panel into a 3-tab layout (<b>Roads</b> / <b>Options</b> / <b>Presets</b>) using native WME CSS theme tokens for full Light &amp; Dark mode compatibility.<br>
+    - Added collapsible option cards with live active/total badges, persisted tab &amp; collapse state, crimson header, and fixed checkbox label double-firing.<br>
+    - Fixed an error when toggling U-turns on segments with one endpoint outside the viewport.<br><br>
 `;
   const scriptName = GM_info.script.name;
   const scriptVersion = GM_info.script.version;
@@ -1196,6 +1198,17 @@
         }
       }
       
+      // Sync lock/speed controls & option group counts when toggled via shortcut
+      if (optionKey === 'setLock') {
+        $('.road-lock-level').prop('disabled', !options[optionKey]);
+      }
+      if (optionKey === 'updateSpeed') {
+        $('.road-speed').prop('disabled', !options[optionKey]);
+      }
+      if (typeof window._ezroadRefreshCounts === 'function') {
+        window._ezroadRefreshCounts();
+      }
+
       // Handle Segment Length / Geometry Check / Segment Connection toggle
       if (optionKey === 'showSegmentLength' || optionKey === 'checkGeometryIssues' || optionKey === 'validateNodeConnection' || optionKey === 'copySegmentAttributes') {
         if (typeof handleSegmentLengthToggle === 'function') {
@@ -3860,7 +3873,7 @@
       container.className = 'ezroad-uturns-container';
       container.style.marginTop = '12px';
       container.style.paddingTop = '12px';
-      container.style.borderTop = '1px solid #e0e0e0';
+      container.style.borderTop = '1px solid var(--hairline, #dadce0)';
 
       const title = document.createElement('p');
       title.innerHTML = '<strong>U-Turns</strong>';
@@ -5353,26 +5366,24 @@
       },
     ];
 
-    // Helper function to create radio buttons
+    // Helper function to create road type rows
     const createRadioButton = (roadType) => {
       const id = `road-${roadType.id}`;
       const isChecked = localOptions.roadType === roadType.value;
-      const lockSetting = localOptions.locks.find((l) => l.id === roadType.id) || { id: roadType.id, lock: 1 };
+      const lockSetting = localOptions.locks.find((l) => l.id === roadType.id) || { id: roadType.id, lock: '1' };
       const speedSetting = localOptions.speeds.find((s) => s.id === roadType.id) || { id: roadType.id, speed: 40 };
 
-      const div = $(`<div class="ezroadsmod-option">
-            <div class="ezroadsmod-radio-container">
-                <input type="radio" id="${id}" name="defaultRoad" data-road-value="${roadType.value}" ${isChecked ? 'checked' : ''}>
-                <label for="${id}">${roadTypeName(roadType)}</label>
-                <select id="lock-level-${roadType.id}" class="road-lock-level" data-road-id="${roadType.id}" ${!localOptions.setLock ? 'disabled' : ''}>
-                    ${locks.map((lock) => `<option value="${lock.value}" ${lockSetting.lock === lock.value ? 'selected' : ''}>${lock.value === 'HRCS' ? 'HRCS' : 'L' + lock.value}</option>`).join('')}
-                </select>
-                <input type="number" id="speed-${roadType.id}" class="road-speed" data-road-id="${roadType.id}"
-                       value="${speedSetting.speed}" min="-1" ${!localOptions.updateSpeed ? 'disabled' : ''}>
-            </div>
+      const div = $(`<div class="wme-ez-road-row">
+            <input type="radio" id="${id}" name="defaultRoad" data-road-value="${roadType.value}" ${isChecked ? 'checked' : ''}>
+            <label class="wme-ez-road-label" for="${id}">${roadTypeName(roadType)}</label>
+            <select id="lock-level-${roadType.id}" class="road-lock-level wme-ez-select" data-road-id="${roadType.id}" ${!localOptions.setLock ? 'disabled' : ''}>
+                ${locks.map((lock) => `<option value="${lock.value}" ${lockSetting.lock === lock.value ? 'selected' : ''}>${lock.value === 'HRCS' ? 'HRCS' : 'L' + lock.value}</option>`).join('')}
+            </select>
+            <input type="number" id="speed-${roadType.id}" class="road-speed wme-ez-num" data-road-id="${roadType.id}"
+                   value="${speedSetting.speed}" min="-1" ${!localOptions.updateSpeed ? 'disabled' : ''}>
         </div>`);
 
-      div.find('input[type="radio"]').on('click', () => {
+      div.find('input[type="radio"]').on('change', () => {
         update('roadType', roadType.value);
         currentRoadType = roadType.value;
       });
@@ -5382,9 +5393,7 @@
       });
 
       div.find('input.road-speed').on('change', function () {
-        // Get the value as a number
         const speedValue = parseInt($(this).val(), 10);
-        // If it's not a number, reset to 0
         if (isNaN(speedValue)) {
           $(this).val(0);
           updateSpeed(roadType.id, 0);
@@ -5396,31 +5405,43 @@
       return div;
     };
 
-    // Helper function to create checkboxes
-    const createCheckbox = (option) => {
+    // Helper function to create leaf checkbox rows (binds 'change' on <input> only — never double-fires on label click)
+    const createCheckbox = (option, onStateChanged) => {
       const isChecked = localOptions[option.key];
-      const otherClass = option.key !== 'autosave' && option.key !== 'copySegmentAttributes' && option.key !== 'showSegmentLength' && option.key !== 'checkGeometryIssues' && option.key !== 'validateNodeConnection' && option.key !== 'restrictExceptMotorbike' && option.key !== 'updateLanes' && option.key !== 'autoApplyToNewSegments' ? 'ezroadsmod-other-checkbox' : '';
+      const otherClass =
+        option.key !== 'autosave' &&
+        option.key !== 'copySegmentAttributes' &&
+        option.key !== 'showSegmentLength' &&
+        option.key !== 'checkGeometryIssues' &&
+        option.key !== 'validateNodeConnection' &&
+        option.key !== 'restrictExceptMotorbike' &&
+        option.key !== 'updateLanes' &&
+        option.key !== 'autoApplyToNewSegments'
+          ? 'ezroadsmod-other-checkbox'
+          : '';
       const attrClass = option.key === 'copySegmentAttributes' ? 'ezroadsmod-attr-checkbox' : '';
 
-      const div = $(`<div class="ezroadsmod-option">
-    <input type="checkbox" id="${option.id}" name="${option.id}" class="${otherClass} ${attrClass}" ${isChecked ? 'checked' : ''} title="${option.tooltip || ''}">
-    <label for="${option.id}" title="${option.tooltip || ''}">${option.text}</label>
-  </div>`);
-      div.on('click', () => {
+      const div = $(`<div class="wme-layer-row">
+        <input type="checkbox" id="${option.id}" name="${option.id}" class="wme-checkbox ${otherClass} ${attrClass}" ${isChecked ? 'checked' : ''} title="${option.tooltip || ''}">
+        <label class="wme-layer-label" for="${option.id}" title="${option.tooltip || ''}">${option.text}</label>
+      </div>`);
+
+      div.find('input[type="checkbox"]').on('change', function () {
+        const checked = $(this).prop('checked');
+
         // Mutually exclusive logic for setStreet and copySegmentName
-        if (option.key === 'setStreet' && $(`#${option.id}`).prop('checked')) {
+        if (option.key === 'setStreet' && checked) {
           $('#copySegmentName').prop('checked', false);
           update('copySegmentName', false);
         }
-        if (option.key === 'copySegmentName' && $(`#${option.id}`).prop('checked')) {
+        if (option.key === 'copySegmentName' && checked) {
           $('#setStreet').prop('checked', false);
           update('setStreet', false);
         }
 
         // Mutual exclusion logic for copySegmentAttributes and other checkboxes
         if (option.key === 'copySegmentAttributes') {
-          if ($(`#${option.id}`).prop('checked')) {
-            // Uncheck all other checkboxes except autosave
+          if (checked) {
             $('.ezroadsmod-other-checkbox').each(function () {
               $(this).prop('checked', false);
               const key = $(this).attr('id');
@@ -5430,245 +5451,860 @@
           } else {
             update('copySegmentAttributes', false);
           }
-        } else if (option.key !== 'autosave' && option.key !== 'showSegmentLength' && option.key !== 'checkGeometryIssues' && option.key !== 'validateNodeConnection' && option.key !== 'restrictExceptMotorbike' && option.key !== 'updateLanes' && option.key !== 'autoApplyToNewSegments') {
-          // If any other checkbox (except autosave, showSegmentLength, checkGeometryIssues, validateNodeConnection, restrictExceptMotorbike, updateLanes, autoApplyToNewSegments) is checked, uncheck copySegmentAttributes
-          if ($(`#${option.id}`).prop('checked')) {
+        } else if (
+          option.key !== 'autosave' &&
+          option.key !== 'showSegmentLength' &&
+          option.key !== 'checkGeometryIssues' &&
+          option.key !== 'validateNodeConnection' &&
+          option.key !== 'restrictExceptMotorbike' &&
+          option.key !== 'updateLanes' &&
+          option.key !== 'autoApplyToNewSegments'
+        ) {
+          if (checked) {
             $('#copySegmentAttributes').prop('checked', false);
             update('copySegmentAttributes', false);
           }
-          update(option.key, $(`#${option.id}`).prop('checked'));
+          update(option.key, checked);
         } else {
-          // Autosave, showSegmentLength, checkGeometryIssues, validateNodeConnection, restrictExceptMotorbike, or updateLanes
-          update(option.key, $(`#${option.id}`).prop('checked'));
+          update(option.key, checked);
         }
 
-        // Handle Segment Length / Geometry Check / Segment Connection toggle
+        if (option.key === 'setLock') {
+          $('.road-lock-level').prop('disabled', !checked);
+        }
+        if (option.key === 'updateSpeed') {
+          $('.road-speed').prop('disabled', !checked);
+          log('Speed update option changed to: ' + checked);
+        }
+
         if (option.key === 'showSegmentLength' || option.key === 'checkGeometryIssues' || option.key === 'validateNodeConnection' || option.key === 'copySegmentAttributes') {
           handleSegmentLengthToggle();
         }
+
+        if (typeof onStateChanged === 'function') {
+          onStateChanged();
+        }
       });
+
       return div;
     };
 
-    // -- Set up the tab for the script
+    // Inject unified, theme-aware styles once into document.head (id-guarded)
+    const injectEZPanelStyles = () => {
+      if (document.getElementById('wme-ez-panel-styles')) return;
+      const styleEl = document.createElement('style');
+      styleEl.id = 'wme-ez-panel-styles';
+      styleEl.textContent = `
+        /* Panel root */
+        .wme-script-panel.wme-ez-panel {
+          box-sizing: border-box;
+          padding: 4px;
+          font-family: inherit;
+          font-size: 11px;
+          line-height: 1.45;
+          color: var(--content_default, #333);
+        }
+        .wme-script-panel.wme-ez-panel *,
+        .wme-script-panel.wme-ez-panel *::before,
+        .wme-script-panel.wme-ez-panel *::after {
+          box-sizing: border-box;
+        }
+
+        /* House crimson header */
+        .wme-ez-panel .wme-header {
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          gap: 6px;
+          padding: 7px 9px;
+          margin-bottom: 6px;
+          border-radius: 6px;
+          background: linear-gradient(135deg, #DC143C 0%, #7d0b22 100%);
+          color: #fff;
+        }
+        .wme-ez-panel .wme-header-title {
+          flex: 1 1 auto;
+          min-width: 0;
+          font-size: 12px;
+          font-weight: 700;
+          letter-spacing: .3px;
+          color: #fff;
+          text-decoration: none;
+          overflow: hidden;
+          text-overflow: ellipsis;
+          white-space: nowrap;
+        }
+        .wme-ez-panel .wme-header-title:hover {
+          text-decoration: underline;
+          color: #fff;
+        }
+        .wme-ez-panel .wme-header-version {
+          flex: none;
+          font-size: 9px;
+          font-weight: 500;
+          color: rgba(255, 255, 255, .9);
+        }
+
+        /* Compact keybind hint strip */
+        .wme-ez-panel .wme-ez-keybind-bar {
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          gap: 6px;
+          padding: 4px 8px;
+          margin-bottom: 8px;
+          border: 1px solid var(--hairline, #dadce0);
+          border-left: 3px solid #29B6F6;
+          border-radius: 5px;
+          background: var(--surface_default, #f8f9fa);
+          font-size: 10px;
+          color: var(--content_p2, #5f6368);
+        }
+        .wme-ez-panel .wme-ez-keybind-bar kbd {
+          padding: 1px 5px;
+          border: 1px solid var(--hairline, #dadce0);
+          border-radius: 3px;
+          background: var(--background_default, #fff);
+          color: var(--content_p1, #202124);
+          font-size: 10px;
+          font-weight: 600;
+        }
+
+        /* Multi-tab navigation bar (Mode B) */
+        .wme-ez-panel .wme-tabs {
+          display: flex;
+          gap: 4px;
+          margin: 0 0 8px;
+          padding: 3px;
+          border: 1px solid var(--hairline, #dadce0);
+          border-radius: 8px;
+          background: var(--background_default, #fff);
+        }
+        .wme-ez-panel .wme-tabs > button.wme-tab {
+          flex: 1 1 0;
+          min-width: 0;
+          box-sizing: border-box;
+          padding: 6px 4px;
+          border: none;
+          border-radius: 6px;
+          background: transparent;
+          color: var(--content_p1, #202124);
+          font-family: inherit;
+          font-size: 10px;
+          font-weight: 700;
+          letter-spacing: .4px;
+          text-transform: uppercase;
+          line-height: 1.2;
+          white-space: nowrap;
+          overflow: hidden;
+          text-overflow: ellipsis;
+          cursor: pointer;
+          appearance: none;
+          -webkit-appearance: none;
+          transition: background-color .15s, color .15s;
+        }
+        .wme-ez-panel .wme-tabs > button.wme-tab:hover {
+          background: var(--surface_default, #f8f9fa);
+        }
+        .wme-ez-panel .wme-tabs > button.wme-tab:focus-visible {
+          outline: 2px solid var(--primary, #0073e6);
+          outline-offset: 1px;
+        }
+        .wme-ez-panel .wme-tabs > button.wme-tab.wme-tab-active {
+          background: var(--primary, #0073e6);
+          color: var(--on_primary, #fff);
+        }
+        .wme-ez-panel .wme-tab-pane[hidden] {
+          display: none;
+        }
+
+        /* Cards & collapsible headers with cyan accent bar */
+        .wme-ez-panel .wme-card {
+          padding: 6px 8px;
+          margin-bottom: 6px;
+          border: 1px solid var(--hairline, #dadce0);
+          border-radius: 6px;
+          background: var(--background_default, #fff);
+        }
+        .wme-ez-panel .wme-card-header {
+          display: flex;
+          align-items: center;
+          gap: 6px;
+          padding: 4px 6px;
+          margin: -2px -2px 6px;
+          border-radius: 4px;
+          border-left: 3px solid #29B6F6;
+          background: var(--surface_default, #f8f9fa);
+          user-select: none;
+        }
+        .wme-ez-panel .wme-card-collapsible > .wme-card-header {
+          cursor: pointer;
+        }
+        .wme-ez-panel .wme-card-collapsible > .wme-card-header:hover .wme-card-title {
+          text-decoration: underline;
+        }
+        .wme-ez-panel .wme-card-header:focus-visible {
+          outline: 2px solid var(--primary, #0073e6);
+          outline-offset: 2px;
+          border-radius: 3px;
+        }
+        .wme-ez-panel .wme-card-title {
+          flex: 1 1 auto;
+          min-width: 0;
+          font-size: 10px;
+          font-weight: 700;
+          letter-spacing: .5px;
+          text-transform: uppercase;
+          color: var(--content_p1, #202124);
+          overflow: hidden;
+          text-overflow: ellipsis;
+          white-space: nowrap;
+        }
+        .wme-ez-panel .wme-card-count {
+          flex: none;
+          font-size: 9px;
+          font-weight: 600;
+          color: var(--content_p2, #5f6368);
+        }
+        .wme-ez-panel .wme-caret {
+          flex: none;
+          width: 10px;
+          text-align: center;
+          font-size: 10px;
+          line-height: 1;
+          color: #29B6F6;
+        }
+        .wme-ez-panel .wme-card-collapsed > .wme-card-header {
+          margin-bottom: -2px;
+        }
+        .wme-ez-panel .wme-card-collapsed > .wme-card-body {
+          display: none;
+        }
+
+        /* Road Type table rows */
+        .wme-ez-panel .wme-ez-road-head {
+          display: flex;
+          align-items: center;
+          gap: 4px;
+          padding: 0 2px 4px;
+          margin-bottom: 4px;
+          border-bottom: 1px solid var(--hairline, #dadce0);
+          font-size: 9px;
+          font-weight: 700;
+          letter-spacing: .4px;
+          text-transform: uppercase;
+          color: var(--content_p2, #5f6368);
+        }
+        .wme-ez-panel .wme-ez-road-row {
+          display: flex;
+          align-items: center;
+          gap: 6px;
+          padding: 2px 3px;
+          margin-bottom: 2px;
+          border-radius: 4px;
+        }
+        .wme-ez-panel .wme-ez-road-row:hover {
+          background: var(--surface_default, #f8f9fa);
+        }
+        .wme-ez-panel .wme-ez-road-row > input[type="radio"] {
+          flex: 0 0 auto;
+          width: 14px !important;
+          height: 14px !important;
+          min-width: 14px;
+          margin: 0 !important;
+          padding: 0 !important;
+          cursor: pointer;
+          accent-color: var(--primary, #0073e6);
+        }
+        .wme-ez-panel .wme-ez-road-label {
+          flex: 1 1 auto;
+          min-width: 0;
+          margin: 0;
+          font-size: 10.5px;
+          color: var(--content_p1, #202124);
+          cursor: pointer;
+          user-select: none;
+          overflow: hidden;
+          text-overflow: ellipsis;
+          white-space: nowrap;
+        }
+        .wme-ez-panel select.wme-ez-select,
+        .wme-ez-panel input.wme-ez-num,
+        .wme-ez-panel input.wme-ez-input {
+          height: 22px;
+          padding: 1px 4px;
+          border: 1px solid var(--hairline, #dadce0);
+          border-radius: 4px;
+          background: var(--surface_default, #f8f9fa);
+          color: var(--content_p1, #202124);
+          font-family: inherit;
+          font-size: 10px;
+          line-height: 1.2;
+        }
+        .wme-ez-panel select.wme-ez-select {
+          width: 66px;
+          flex: none;
+        }
+        .wme-ez-panel input.wme-ez-num {
+          width: 48px;
+          flex: none;
+          text-align: center;
+        }
+        .wme-ez-panel input.wme-ez-input {
+          width: 100%;
+          height: 26px;
+          padding: 3px 6px;
+          font-size: 10.5px;
+        }
+        .wme-ez-panel select.wme-ez-select:disabled,
+        .wme-ez-panel input.wme-ez-num:disabled {
+          opacity: .45;
+          cursor: not-allowed;
+        }
+
+        /* Leaf checkbox rows */
+        .wme-ez-panel .wme-layer-row {
+          display: flex;
+          align-items: center;
+          gap: 8px;
+          min-height: 20px;
+          margin: 0 0 3px;
+          padding: 2px 3px;
+          border-radius: 3px;
+        }
+        .wme-ez-panel .wme-layer-row:hover {
+          background: var(--surface_default, #f8f9fa);
+        }
+        .wme-ez-panel .wme-layer-row:last-child {
+          margin-bottom: 0;
+        }
+        .wme-ez-panel .wme-layer-row > input.wme-checkbox {
+          flex: 0 0 auto;
+          box-sizing: border-box;
+          width: 14px !important;
+          height: 14px !important;
+          min-width: 14px;
+          margin: 0 !important;
+          padding: 0 !important;
+          cursor: pointer;
+          accent-color: var(--primary, #0073e6);
+        }
+        .wme-ez-panel .wme-layer-label {
+          flex: 1 1 auto;
+          min-width: 0;
+          margin: 0;
+          font-size: 10.5px;
+          line-height: 1.3;
+          color: var(--content_p1, #202124);
+          cursor: pointer;
+          user-select: none;
+        }
+
+        /* Sub-option indented numeric row */
+        .wme-ez-panel .wme-ez-subrow {
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          gap: 6px;
+          margin: 0 0 5px 20px;
+          padding: 3px 6px;
+          border-left: 2px solid #29B6F6;
+          border-radius: 3px;
+          background: var(--surface_default, #f8f9fa);
+        }
+        .wme-ez-panel .wme-ez-subrow label {
+          margin: 0;
+          font-size: 10px;
+          color: var(--content_p2, #5f6368);
+        }
+
+        /* Buttons */
+        .wme-ez-panel .wme-btn-row {
+          display: flex;
+          gap: 5px;
+          margin-bottom: 6px;
+        }
+        .wme-ez-panel .wme-btn {
+          display: inline-flex;
+          align-items: center;
+          justify-content: center;
+          width: 100%;
+          padding: 6px 10px;
+          margin: 0;
+          border: none;
+          border-radius: 5px;
+          font-family: inherit;
+          font-size: 11px;
+          font-weight: 600;
+          line-height: 1.2;
+          text-align: center;
+          color: var(--on_primary, #fff);
+          cursor: pointer;
+          transition: background-color .15s, opacity .15s;
+        }
+        .wme-ez-panel .wme-btn:disabled {
+          opacity: .5;
+          cursor: not-allowed;
+        }
+        .wme-ez-panel .wme-btn-sm {
+          width: auto;
+          padding: 3px 8px;
+          font-size: 10px;
+        }
+        .wme-ez-panel .wme-btn-primary {
+          background: var(--primary, #0073e6);
+          color: var(--on_primary, #fff);
+        }
+        .wme-ez-panel .wme-btn-primary:hover:not(:disabled) {
+          background: var(--primary_variant, #0052a3);
+        }
+        .wme-ez-panel .wme-btn-secondary {
+          background: var(--surface_variant, #f0f1f3);
+          color: var(--content_p1, #202124);
+          border: 1px solid var(--hairline, #dadce0);
+        }
+        .wme-ez-panel .wme-btn-secondary:hover:not(:disabled) {
+          background: var(--surface_default, #f8f9fa);
+        }
+        .wme-ez-panel .wme-btn-danger {
+          background: #E57373;
+          color: #fff;
+        }
+        .wme-ez-panel .wme-btn-danger:hover:not(:disabled) {
+          background: #D32F2F;
+        }
+
+        /* Preset items */
+        .wme-ez-panel .wme-ez-preset-item {
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          gap: 6px;
+          margin-bottom: 4px;
+          padding: 5px 6px;
+          border: 1px solid var(--hairline, #dadce0);
+          border-radius: 5px;
+          background: var(--surface_default, #f8f9fa);
+        }
+        .wme-ez-panel .wme-ez-preset-meta {
+          min-width: 0;
+          flex: 1 1 auto;
+          overflow: hidden;
+          text-overflow: ellipsis;
+          white-space: nowrap;
+          color: var(--content_p1, #202124);
+        }
+        .wme-ez-panel .wme-ez-preset-date {
+          font-size: 9.5px;
+          color: var(--content_p2, #5f6368);
+          margin-left: 4px;
+        }
+        .wme-ez-panel .wme-ez-preset-badge {
+          display: inline-block;
+          padding: 1px 5px;
+          margin-right: 4px;
+          border-radius: 3px;
+          background: #8BC34A;
+          color: #fff;
+          font-size: 9px;
+          font-weight: 700;
+        }
+        .wme-ez-panel .wme-ez-preset-actions {
+          display: flex;
+          align-items: center;
+          gap: 3px;
+          flex: none;
+        }
+        .wme-ez-panel .wme-status {
+          font-size: 10px;
+          font-style: italic;
+          color: var(--content_p2, #5f6368);
+        }
+
+        /* Edit-panel injected controls (lane buttons & node U-turn dark override) */
+        .ezroad-lane-buttons-container {
+          display: flex;
+          align-items: center;
+          gap: 2px;
+          padding: 4px 5px;
+          margin: 2px 0;
+          flex-wrap: wrap;
+          border: 1px solid var(--hairline, #dadce0);
+          border-radius: 6px;
+          background: var(--surface_default, #f8f9fa);
+          color: var(--content_p1, #202124);
+        }
+        .ezroad-lane-buttons-container .ezroad-lane-label {
+          font-size: 12px;
+          font-weight: 600;
+          margin-right: 6px;
+          white-space: nowrap;
+          min-width: 40px;
+          color: var(--content_p1, #202124);
+        }
+        .ezroad-lane-buttons-container wz-checkable-chip.ezroad-lane-chip {
+          margin: 0;
+        }
+        [wz-theme="dark"] #ezroad-uturns-disallow-btn,
+        [wz-theme="dark"] #ezroad-uturns-allow-btn {
+          --wz-button-background-color: var(--always_dark_surface_default) !important;
+        }
+      `;
+      (document.head || document.documentElement).appendChild(styleEl);
+    };
+
+    // -- Set up the tab for the script (Mode B: 3-tab layout — Roads / Options / Presets)
     wmeSDK.Sidebar.registerScriptTab().then(({ tabLabel, tabPane }) => {
       tabLabel.innerText = 'EZRoads Mod🅱️';
       tabLabel.title = 'Easily Update Roads';
 
-      // Setup base styles
-      const styles = $(`<style>
-            #ezroadsmod-settings {
-                padding-right: 10px;
-                box-sizing: border-box;
-            }
-            #ezroadsmod-settings * {
-                box-sizing: border-box;
-            }
-            #ezroadsmod-settings h2, #ezroadsmod-settings h5 {
-                margin-top: 0;
-                margin-bottom: 10px;
-            }
-            .ezroadsmod-section {
-                margin-bottom: 15px;
-            }
-            .ezroadsmod-option {
-                margin-bottom: 8px;
-            }
-            .ezroadsmod-radio-container {
-                display: flex;
-                align-items: center;
-            }
-            .ezroadsmod-radio-container input[type="radio"] {
-                margin-right: 5px;
-            }
-            .ezroadsmod-radio-container label {
-                flex: 1;
-                margin-right: 10px;
-                text-align: left;
-            }
-            .ezroadsmod-radio-container select {
-                width: 80px;
-                margin-left: auto;
-                margin-right: 5px;
-            }
-            .ezroadsmod-radio-container input.road-speed {
-                width: 50px;
-                margin-right: 5px;
-            }
-            .ezroadsmod-reset-button {
-                margin-top: 20px;
-                padding: 8px 12px;
-                background-color: #f44336;
-                color: white;
-                border: none;
-                border-radius: 4px;
-                cursor: pointer;
-                font-weight: bold;
-            }
-            .ezroadsmod-reset-button:hover {
-                background-color: #d32f2f;
-            }
-            .ezroad-lane-buttons-container {
-                display: flex;
-                align-items: center;
-                gap: 2px;
-                padding: 4px 5px;
-                margin: 2px 0;
-                flex-wrap: wrap;
-                border: 1px solid #ccc;
-                border-radius: 6px;
-                background: rgba(128, 128, 128, 0.05);
-            }
-            .ezroad-lane-buttons-container .ezroad-lane-label {
-                font-size: 12px;
-                font-weight: 600;
-                margin-right: 6px;
-                white-space: nowrap;
-                min-width: 40px;
-            }
-            .ezroad-lane-buttons-container wz-checkable-chip.ezroad-lane-chip {
-                margin: 0;
-            }
-        </style>`);
+      injectEZPanelStyles();
 
-      tabPane.innerHTML = '<div id="ezroadsmod-settings"></div>';
+      tabPane.innerHTML = '<div id="ezroadsmod-settings" class="wme-script-panel wme-ez-panel"></div>';
       const scriptContentPane = $('#ezroadsmod-settings');
-      scriptContentPane.append(styles);
 
-      // Header section
+      // --- 1. House Crimson Header ---
       const quickUpdateCombo = getOptions().sdkShortcuts?.QuickUpdate?.combo || null;
-      const header = $(`<div class="ezroadsmod-section">
-		<h2>EZRoads Mod🅱️</h2>
-		<div>Current Version: <b>${scriptVersion}</b></div>
-		<div>Quick Update Keybind: ${quickUpdateCombo ? `<kbd>${quickUpdateCombo}</kbd>` : '<i>Not assigned</i>'}</div>
-		<div style="font-size: 0.8em;">Configure shortcuts in WME Settings → Keyboard Shortcuts</div>
-		</div>`);
+      const header = $(`<div class="wme-header">
+        <a class="wme-header-title" href="${forumURL}" target="_blank" rel="noopener noreferrer">EZRoads Mod Beta</a>
+        <span class="wme-header-version">v${scriptVersion}</span>
+      </div>
+      <div class="wme-ez-keybind-bar" title="Configure shortcuts in WME Settings → Keyboard Shortcuts">
+        <span>Quick Update Keybind</span>
+        <span>${quickUpdateCombo ? `<kbd>${quickUpdateCombo}</kbd>` : '<i>Set in WME Shortcuts</i>'}</span>
+      </div>`);
       scriptContentPane.append(header);
 
-      // Road type and options header
-      const roadTypeHeader = $(`<div class="ezroads-section">
-        <div style="display: flex; align-items: center;">
-        <div style="flex-grow: 1; text-align: center;">Road Type</div>
-        <div style="width: 80px; text-align: center;">Lock</div>
-        <div style="width: 60px; text-align: center;">Speed</div>
+      // --- 2. Multi-Tab Navigation Bar (persisted) ---
+      const ACTIVE_TAB_KEY = 'WME_EZRoads_Mod_ActiveTab';
+      const COLLAPSED_KEY = 'WME_EZRoads_Mod_CollapsedCards';
+      const savedTab = window.localStorage.getItem(ACTIVE_TAB_KEY) || 'roads';
+      let collapsedState = {};
+      try {
+        collapsedState = JSON.parse(window.localStorage.getItem(COLLAPSED_KEY)) || {};
+      } catch (e) {
+        collapsedState = {};
+      }
+      const saveCollapsedState = () => {
+        try {
+          window.localStorage.setItem(COLLAPSED_KEY, JSON.stringify(collapsedState));
+        } catch (e) {}
+      };
+
+      const tabBar = $(`<div class="wme-tabs" role="tablist">
+        <button class="wme-tab" type="button" role="tab" data-tab="roads" aria-controls="wme-ez-pane-roads">Roads</button>
+        <button class="wme-tab" type="button" role="tab" data-tab="options" aria-controls="wme-ez-pane-options">Options</button>
+        <button class="wme-tab" type="button" role="tab" data-tab="presets" aria-controls="wme-ez-pane-presets">Presets</button>
+      </div>`);
+      scriptContentPane.append(tabBar);
+
+      const paneRoads = $('<div id="wme-ez-pane-roads" class="wme-tab-pane" role="tabpanel"></div>');
+      const paneOptions = $('<div id="wme-ez-pane-options" class="wme-tab-pane" role="tabpanel"></div>');
+      const panePresets = $('<div id="wme-ez-pane-presets" class="wme-tab-pane" role="tabpanel"></div>');
+      scriptContentPane.append(paneRoads, paneOptions, panePresets);
+
+      const panesByKey = { roads: paneRoads, options: paneOptions, presets: panePresets };
+      const activateTab = (tabKey) => {
+        const key = panesByKey[tabKey] ? tabKey : 'roads';
+        tabBar.find('button.wme-tab').each(function () {
+          const isTarget = $(this).data('tab') === key;
+          $(this)
+            .toggleClass('wme-tab-active', isTarget)
+            .attr('aria-selected', isTarget ? 'true' : 'false')
+            .attr('tabindex', isTarget ? '0' : '-1');
+        });
+        Object.keys(panesByKey).forEach((k) => {
+          panesByKey[k].prop('hidden', k !== key);
+        });
+        try {
+          window.localStorage.setItem(ACTIVE_TAB_KEY, key);
+        } catch (e) {}
+      };
+
+      tabBar.on('click', 'button.wme-tab', function () {
+        activateTab($(this).data('tab'));
+      });
+      activateTab(savedTab);
+
+      // Helper to build a collapsible card with persisted state & keyboard toggle
+      const createCollapsibleCard = (storageKey, titleText, initialCountText = '') => {
+        const isCollapsed = collapsedState[storageKey] === true;
+        const card = $(`<div class="wme-card wme-card-collapsible${isCollapsed ? ' wme-card-collapsed' : ''}">
+          <div class="wme-card-header" role="button" tabindex="0" aria-expanded="${!isCollapsed}">
+            <span class="wme-caret">${isCollapsed ? '▸' : '▾'}</span>
+            <span class="wme-card-title">${titleText}</span>
+            ${initialCountText !== null ? `<span class="wme-card-count">${initialCountText}</span>` : ''}
+          </div>
+          <div class="wme-card-body"></div>
+        </div>`);
+
+        const toggleCard = () => {
+          const nowCollapsed = !card.hasClass('wme-card-collapsed');
+          card.toggleClass('wme-card-collapsed', nowCollapsed);
+          card.find('> .wme-card-header').attr('aria-expanded', String(!nowCollapsed));
+          card.find('> .wme-card-header > .wme-caret').text(nowCollapsed ? '▸' : '▾');
+          collapsedState[storageKey] = nowCollapsed;
+          saveCollapsedState();
+        };
+
+        card.find('> .wme-card-header')
+          .on('click', toggleCard)
+          .on('keydown', (e) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault();
+              toggleCard();
+            }
+          });
+
+        return { card, body: card.find('> .wme-card-body'), countEl: card.find('> .wme-card-header > .wme-card-count') };
+      };
+
+      // --- TAB 1: ROADS ---
+      const roadsCard = $(`<div class="wme-card">
+        <div class="wme-card-header">
+          <span class="wme-card-title">Road Type, Lock &amp; Speed</span>
         </div>
-        </div>`);
-      scriptContentPane.append(roadTypeHeader);
-
-      // Road type section with header
-      const roadTypeSection = $(`<div class="ezroads-section">
-        <div id="road-type-options"></div>
-        </div>`);
-      scriptContentPane.append(roadTypeSection);
-
-      const roadTypeOptions = roadTypeSection.find('#road-type-options');
+        <div class="wme-card-body">
+          <div class="wme-ez-road-head">
+            <span style="flex:1 1 auto;">Road Type</span>
+            <span style="width:66px; text-align:center;">Lock</span>
+            <span style="width:48px; text-align:center;">Speed</span>
+          </div>
+          <div id="road-type-options"></div>
+        </div>
+      </div>`);
+      const roadTypeOptions = roadsCard.find('#road-type-options');
       roadTypes.forEach((roadType) => {
         roadTypeOptions.append(createRadioButton(roadType));
       });
-      // Additional options section
-      const additionalSection = $(`<div class="ezroadsmod-section">
-            <h5>Additional Options</h5>
-            <div id="additional-options"></div>
-        </div>`);
-      scriptContentPane.append(additionalSection);
+      paneRoads.append(roadsCard);
 
-      const additionalOptions = additionalSection.find('#additional-options');
-      checkboxOptions.forEach((option) => {
-        additionalOptions.append(createCheckbox(option));
-        
-        // Add threshold input right after the checkGeometryIssues checkbox
-        if (option.key === 'checkGeometryIssues') {
-          const geometryThresholdDiv = $(`<div class="ezroadsmod-option" style="margin-left: 20px; margin-top: -5px;">
-            <label for="geometryIssueThreshold" style="font-size: 0.9em;">Threshold distance (meters):</label>
-            <input type="number" id="geometryIssueThreshold" min="0.1" max="10" step="0.1" value="${
-              localOptions.geometryIssueThreshold || 2
-            }" style="width: 60px; margin-left: 5px;" title="Distance in meters to check for geometry nodes near segment endpoints">
-          </div>`);
-          additionalOptions.append(geometryThresholdDiv);
+      // --- TAB 2: OPTIONS (3 collapsible cards with live Active/Total badges) ---
+      const optionGroups = [
+        {
+          storageKey: 'grp_updates',
+          title: 'Segment Updates',
+          keys: ['setStreet', 'setStreetCity', 'unpaved', 'setLock', 'updateSpeed', 'enableUTurn', 'copySegmentName', 'copySegmentAttributes', 'restrictExceptMotorbike'],
+        },
+        {
+          storageKey: 'grp_validation',
+          title: 'Validation & Overlays',
+          keys: ['showSegmentLength', 'checkGeometryIssues', 'validateNodeConnection'],
+        },
+        {
+          storageKey: 'grp_workflow',
+          title: 'Workflow & Edit Panel',
+          keys: ['autosave', 'autoApplyToNewSegments', 'updateLanes'],
+        },
+      ];
+
+      const groupCountRefreshers = [];
+      const refreshAllGroupCounts = () => {
+        groupCountRefreshers.forEach((fn) => fn());
+      };
+      window._ezroadRefreshCounts = refreshAllGroupCounts;
+
+      optionGroups.forEach((group) => {
+        const groupOpts = group.keys
+          .map((k) => checkboxOptions.find((o) => o.key === k))
+          .filter(Boolean);
+        const { card, body, countEl } = createCollapsibleCard(group.storageKey, group.title, '');
+
+        const updateCount = () => {
+          const optsNow = getOptions();
+          const active = groupOpts.filter((o) => Boolean(optsNow[o.key])).length;
+          countEl.text(`${active}/${groupOpts.length}`);
+        };
+        groupCountRefreshers.push(updateCount);
+
+        groupOpts.forEach((option) => {
+          body.append(createCheckbox(option, refreshAllGroupCounts));
+
+          if (option.key === 'checkGeometryIssues') {
+            const geometryThresholdDiv = $(`<div class="wme-ez-subrow">
+              <label for="geometryIssueThreshold">Threshold distance (m)</label>
+              <input type="number" id="geometryIssueThreshold" class="wme-ez-num" min="0.1" max="10" step="0.1" value="${
+                localOptions.geometryIssueThreshold || 2
+              }" title="Distance in meters to check for geometry nodes near segment endpoints">
+            </div>`);
+            geometryThresholdDiv.find('input').on('change', function () {
+              let thresholdValue = parseFloat($(this).val());
+              if (isNaN(thresholdValue) || thresholdValue < 0.1) {
+                thresholdValue = 2;
+                $(this).val(2);
+              } else if (thresholdValue > 10) {
+                thresholdValue = 10;
+                $(this).val(10);
+              }
+              update('geometryIssueThreshold', thresholdValue);
+              if (getOptions().checkGeometryIssues) {
+                rebuildSegmentLengthDisplay();
+              }
+            });
+            body.append(geometryThresholdDiv);
+          }
+
+          if (option.key === 'validateNodeConnection') {
+            const connectionRadiusDiv = $(`<div class="wme-ez-subrow">
+              <label for="connectionCheckRadius">Connection check radius (m)</label>
+              <input type="number" id="connectionCheckRadius" class="wme-ez-num" min="1" max="20" step="0.5" value="${
+                localOptions.connectionCheckRadius || 5
+              }" title="Radius in meters to check if a disconnected node is near another segment">
+            </div>`);
+            connectionRadiusDiv.find('input').on('change', function () {
+              let radiusValue = parseFloat($(this).val());
+              if (isNaN(radiusValue) || radiusValue < 1) {
+                radiusValue = 5;
+                $(this).val(5);
+              } else if (radiusValue > 20) {
+                radiusValue = 20;
+                $(this).val(20);
+              }
+              update('connectionCheckRadius', radiusValue);
+              if (getOptions().validateNodeConnection) {
+                rebuildSegmentLengthDisplay();
+              }
+            });
+            body.append(connectionRadiusDiv);
+          }
+        });
+
+        updateCount();
+        paneOptions.append(card);
+      });
+
+      // --- TAB 3: PRESETS, EXPORT/IMPORT & RESET ---
+      const presetsCardObj = createCollapsibleCard('grp_presets', 'Custom Lock/Speed Presets', '');
+      presetsCardObj.body.append(`
+        <div class="wme-btn-row">
+          <input id="ezroadsmod-preset-name" class="wme-ez-input" type="text" placeholder="Preset name">
+          <button id="ezroadsmod-save-preset-btn" class="wme-btn wme-btn-primary wme-btn-sm" type="button">Save</button>
+        </div>
+        <div id="ezroadsmod-presets-list"></div>
+      `);
+      panePresets.append(presetsCardObj.card);
+
+      const refreshPresetsList = () => {
+        const presets = getCustomPresets();
+        const presetsListDiv = presetsCardObj.body.find('#ezroadsmod-presets-list');
+        presetsListDiv.empty();
+
+        const presetNames = Object.keys(presets);
+        presetsCardObj.countEl.text(`${presetNames.length}`);
+        const currentPresetName = getCurrentPresetName();
+        const isModified = isCurrentPresetModified();
+
+        if (presetNames.length === 0) {
+          presetsListDiv.append('<div class="wme-status">No presets saved.</div>');
+          return;
         }
-        
-        // Add connection radius input right after the validateNodeConnection checkbox
-        if (option.key === 'validateNodeConnection') {
-          const connectionRadiusDiv = $(`<div class="ezroadsmod-option" style="margin-left: 20px; margin-top: -5px;">
-            <label for="connectionCheckRadius" style="font-size: 0.9em;">Connection check radius (meters):</label>
-            <input type="number" id="connectionCheckRadius" min="1" max="20" step="0.5" value="${
-              localOptions.connectionCheckRadius || 5
-            }" style="width: 60px; margin-left: 5px;" title="Radius in meters to check if a disconnected node is near another segment">
-          </div>`);
-          additionalOptions.append(connectionRadiusDiv);
+
+        presetNames.forEach((presetName) => {
+          const presetData = presets[presetName];
+          const savedDate = presetData.savedAt ? new Date(presetData.savedAt).toLocaleDateString() : 'Unknown';
+          const isCurrent = currentPresetName === presetName && !isModified;
+          const currentIndicator = isCurrent ? '<span class="wme-ez-preset-badge">Current</span>' : '';
+
+          const presetDiv = $(`
+            <div class="wme-ez-preset-item">
+              <div class="wme-ez-preset-meta" title="${presetName} (${savedDate})">
+                <strong>${presetName}</strong>
+                <span class="wme-ez-preset-date">(${savedDate})</span>
+              </div>
+              <div class="wme-ez-preset-actions">
+                ${currentIndicator}
+                <button class="ezroadsmod-load-preset-btn wme-btn wme-btn-secondary wme-btn-sm" type="button" data-preset-name="${presetName}">Load</button>
+                <button class="ezroadsmod-delete-preset-btn wme-btn wme-btn-danger wme-btn-sm" type="button" data-preset-name="${presetName}">Delete</button>
+              </div>
+            </div>
+          `);
+          presetsListDiv.append(presetDiv);
+        });
+      };
+
+      refreshPresetsList();
+      presetsCardObj.body.find('#ezroadsmod-presets-list').on('refresh-presets', refreshPresetsList);
+
+      presetsCardObj.body.on('click', '#ezroadsmod-save-preset-btn', function () {
+        const presetName = presetsCardObj.body.find('#ezroadsmod-preset-name').val().trim();
+        if (!presetName) {
+          alert('Please enter a preset name.');
+          return;
+        }
+        const presets = getCustomPresets();
+        if (presets[presetName]) {
+          if (!confirm(`Preset "${presetName}" already exists. Overwrite it?`)) return;
+        }
+        if (saveCustomPreset(presetName)) {
+          presetsCardObj.body.find('#ezroadsmod-preset-name').val('');
+          refreshPresetsList();
+          if (WazeToastr?.Alerts) {
+            WazeToastr.Alerts.success(`${scriptName}`, `Preset "${presetName}" saved!`, false, false, 2000);
+          } else {
+            alert(`${scriptName} Preset "${presetName}" saved!`);
+          }
         }
       });
 
-      // Handle geometry threshold input change
-      $(document).on('change', '#geometryIssueThreshold', function () {
-        let thresholdValue = parseFloat($(this).val());
-        if (isNaN(thresholdValue) || thresholdValue < 0.1) {
-          thresholdValue = 2;
-          $(this).val(2);
-        } else if (thresholdValue > 10) {
-          thresholdValue = 10;
-          $(this).val(10);
-        }
-        update('geometryIssueThreshold', thresholdValue);
-        // Refresh display if geometry check is enabled
-        if (localOptions.checkGeometryIssues) {
-          rebuildSegmentLengthDisplay();
-        }
-      });
+      presetsCardObj.body.on('click', '.ezroadsmod-load-preset-btn', function () {
+        const presetName = $(this).data('preset-name');
+        if (loadCustomPreset(presetName)) {
+          const options = getOptions();
+          localOptions.locks = options.locks;
+          localOptions.speeds = options.speeds;
 
-      // Handle connection check radius input change
-      $(document).on('change', '#connectionCheckRadius', function () {
-        let radiusValue = parseFloat($(this).val());
-        if (isNaN(radiusValue) || radiusValue < 1) {
-          radiusValue = 5;
-          $(this).val(5);
-        } else if (radiusValue > 20) {
-          radiusValue = 20;
-          $(this).val(20);
-        }
-        update('connectionCheckRadius', radiusValue);
-        // Refresh display if segment connection validation is enabled
-        if (localOptions.validateNodeConnection) {
-          rebuildSegmentLengthDisplay();
+          $('.road-lock-level').each(function () {
+            const roadId = $(this).data('road-id');
+            const lockSetting = localOptions.locks.find((l) => l.id == roadId);
+            if (lockSetting) $(this).val(lockSetting.lock);
+          });
+
+          $('.road-speed').each(function () {
+            const roadId = $(this).data('road-id');
+            const speedSetting = localOptions.speeds.find((s) => s.id == roadId);
+            if (speedSetting) $(this).val(speedSetting.speed);
+          });
+
+          refreshPresetsList();
+
+          if (WazeToastr?.Alerts) {
+            WazeToastr.Alerts.success(`${scriptName}`, `Preset "${presetName}" loaded!`, false, false, 2000);
+          } else {
+            alert(`${scriptName} Preset "${presetName}" loaded!`);
+          }
+        } else {
+          alert(`${scriptName} Failed to load preset "${presetName}".`);
         }
       });
 
-      // Update all lock dropdowns when setLock checkbox changes
-      $(document).on('click', '#setLock', function () {
-        const isChecked = $(this).prop('checked');
-        $('.road-lock-level').prop('disabled', !isChecked);
-      });
+      presetsCardObj.body.on('click', '.ezroadsmod-delete-preset-btn', function () {
+        const presetName = $(this).data('preset-name');
+        if (!confirm(`Are you sure you want to delete preset "${presetName}"?`)) return;
 
-      // Update all speed inputs when updateSpeed checkbox changes
-      $(document).on('click', '#updateSpeed', function () {
-        const isChecked = $(this).prop('checked');
-        $('.road-speed').prop('disabled', !isChecked);
-        log('Speed update option changed to: ' + isChecked);
-      });
-
-      // Reset button section
-      const resetButton = $(`<button class="ezroadsmod-reset-button">Reset All Options</button>`);
-      resetButton.on('click', function () {
-        if (confirm('Are you sure you want to reset all options to default values? It will reload the webpage!')) {
-          resetOptions();
+        if (deleteCustomPreset(presetName)) {
+          refreshPresetsList();
+          if (WazeToastr?.Alerts) {
+            WazeToastr.Alerts.success(`${scriptName}`, `Preset "${presetName}" deleted!`, false, false, 2000);
+          } else {
+            alert(`${scriptName} Preset "${presetName}" deleted!`);
+          }
+        } else {
+          alert(`${scriptName} Failed to delete preset "${presetName}".`);
         }
       });
-      scriptContentPane.append(resetButton);
 
-      // --- Export/Import Config UI ---
-      const exportImportSection = $(
-        `<div class="ezroadsmod-section" style="margin-top:10px;">
-          <div style="display:flex; align-items:center; gap:5px; margin-bottom:5px;">
-            <button id="ezroadsmod-export-btn" style="font-size:0.9em;padding:4px 8px;white-space:nowrap;">Export Lock/Speed Config</button>
-            <button id="ezroadsmod-import-btn" style="font-size:0.9em;padding:4px 8px;white-space:nowrap;">Import Lock/Speed Config</button>
-          </div>
-          <input id="ezroadsmod-import-input" type="text" placeholder="Paste config here" style="width:95%;font-size:0.9em;padding:3px;">
-        </div>`
-      );
-      scriptContentPane.append(exportImportSection);
+      // Export / Import Card
+      const exportImportCard = createCollapsibleCard('grp_export_import', 'Export / Import Config', null);
+      exportImportCard.body.append(`
+        <div class="wme-btn-row">
+          <button id="ezroadsmod-export-btn" class="wme-btn wme-btn-secondary" type="button">Export Config</button>
+          <button id="ezroadsmod-import-btn" class="wme-btn wme-btn-primary" type="button">Import Config</button>
+        </div>
+        <input id="ezroadsmod-import-input" class="wme-ez-input" type="text" placeholder="Paste exported JSON config here">
+      `);
+      panePresets.append(exportImportCard.card);
 
-      // Export logic
-      $(document).on('click', '#ezroadsmod-export-btn', function () {
+      exportImportCard.body.on('click', '#ezroadsmod-export-btn', function () {
         const options = getOptions();
         const presets = getCustomPresets();
         const exportData = {
@@ -5677,7 +6313,6 @@
           customPresets: presets,
         };
         const exportStr = JSON.stringify(exportData, null, 2);
-        // Copy to clipboard
         navigator.clipboard.writeText(exportStr).then(
           () => {
             if (WazeToastr?.Alerts) {
@@ -5692,9 +6327,8 @@
         );
       });
 
-      // Import logic
-      $(document).on('click', '#ezroadsmod-import-btn', function () {
-        const importStr = $('#ezroadsmod-import-input').val();
+      exportImportCard.body.on('click', '#ezroadsmod-import-btn', function () {
+        const importStr = exportImportCard.body.find('#ezroadsmod-import-input').val();
         if (!importStr) {
           alert(`[${scriptName}] Please paste a config string to import.`);
           return;
@@ -5711,23 +6345,19 @@
           options.locks = importData.locks;
           options.speeds = importData.speeds;
           saveOptions(options);
-          // Update in-memory localOptions and UI
           localOptions.locks = importData.locks;
           localOptions.speeds = importData.speeds;
 
-          // Import custom presets if they exist
           if (importData.customPresets) {
             window.localStorage.setItem('WME_EZRoads_Mod_CustomPresets', JSON.stringify(importData.customPresets));
             refreshPresetsList();
           }
 
-          // Update lock dropdowns
           $('.road-lock-level').each(function () {
             const roadId = $(this).data('road-id');
             const lockSetting = localOptions.locks.find((l) => l.id == roadId);
             if (lockSetting) $(this).val(lockSetting.lock);
           });
-          // Update speed inputs
           $('.road-speed').each(function () {
             const roadId = $(this).data('road-id');
             const speedSetting = localOptions.speeds.find((s) => s.id == roadId);
@@ -5745,145 +6375,16 @@
         }
       });
 
-      // --- Custom Presets UI ---
-      const customPresetsSection = $(
-        `<div class="ezroadsmod-section" style="margin-top:15px; padding-top:12px; border-top: 1px solid #ccc;">
-          <div style="font-weight:bold; margin-bottom:6px; font-size:0.95em;">Custom Lock/Speed Presets</div>
-          <div style="margin-bottom:6px;">
-            <input id="ezroadsmod-preset-name" type="text" placeholder="Preset name" style="width:45%;margin-right:5px;font-size:0.9em;padding:3px;">
-            <button id="ezroadsmod-save-preset-btn" style="font-size:0.9em;padding:3px 8px;">Save</button>
-          </div>
-          <div id="ezroadsmod-presets-list" style="margin-top:6px;"></div>
-        </div>`
-      );
-      scriptContentPane.append(customPresetsSection);
-
-      // Function to refresh the presets list UI
-      const refreshPresetsList = () => {
-        const presets = getCustomPresets();
-        const presetsListDiv = $('#ezroadsmod-presets-list');
-        presetsListDiv.empty();
-
-        const presetNames = Object.keys(presets);
-        const currentPresetName = getCurrentPresetName();
-        const isModified = isCurrentPresetModified();
-
-        if (presetNames.length === 0) {
-          presetsListDiv.append('<div style="color:#888;font-style:italic;font-size:0.85em;">No presets saved.</div>');
-          return;
-        }
-
-        presetNames.forEach((presetName) => {
-          const presetData = presets[presetName];
-          const savedDate = presetData.savedAt ? new Date(presetData.savedAt).toLocaleDateString() : 'Unknown';
-          const isCurrent = currentPresetName === presetName && !isModified;
-          const currentIndicator = isCurrent ? '<span style="color:#4CAF50; font-weight:bold; margin-right:5px;">Current</span>' : '';
-
-          const presetDiv = $(
-            `<div class="ezroadsmod-preset-item" style="margin-bottom:5px; padding:5px 5px 5px 5px; background-color:rgba(128, 128, 128, 0.12); border-radius:3px;">
-              <div style="display:flex; align-items:center; justify-content:space-between; padding-right:10px;">
-                <div style="font-size:1.0em;">
-                  <strong>${presetName}</strong>
-                  <span style="font-size:0.85em; color: #949494ff; margin-left:5px;">(${savedDate})</span>
-                </div>
-                <div style="white-space:nowrap;">
-                  ${currentIndicator}
-                  <button class="ezroadsmod-load-preset-btn" data-preset-name="${presetName}" style="margin-right:2px;font-size:0.9em;padding:2px 5px;">Load</button>
-                  <button class="ezroadsmod-delete-preset-btn" data-preset-name="${presetName}" style="background-color:#f44336; color:white;font-size:0.9em;padding:3px 8px;">Delete</button>
-                </div>
-              </div>
-            </div>`
-          );
-          presetsListDiv.append(presetDiv);
-        });
-      };
-
-      // Initial load of presets list
-      refreshPresetsList();
-
-      // Add event listener for refreshing presets list when settings change
-      $('#ezroadsmod-presets-list').on('refresh-presets', refreshPresetsList);
-
-      // Save preset
-      $(document).on('click', '#ezroadsmod-save-preset-btn', function () {
-        const presetName = $('#ezroadsmod-preset-name').val().trim();
-        if (!presetName) {
-          alert('Please enter a preset name.');
-          return;
-        }
-
-        const presets = getCustomPresets();
-        if (presets[presetName]) {
-          if (!confirm(`Preset "${presetName}" already exists. Overwrite it?`)) {
-            return;
-          }
-        }
-
-        if (saveCustomPreset(presetName)) {
-          $('#ezroadsmod-preset-name').val('');
-          refreshPresetsList();
-          if (WazeToastr?.Alerts) {
-            WazeToastr.Alerts.success(`${scriptName}`, `Preset "${presetName}" saved!`, false, false, 2000);
-          } else {
-            alert(`${scriptName} Preset "${presetName}" saved!`);
-          }
+      // Danger Zone: Reset All Options
+      const resetCard = $(`<div class="wme-card">
+        <button class="wme-btn wme-btn-danger" type="button" id="ezroadsmod-reset-btn">Reset All Options</button>
+      </div>`);
+      resetCard.find('#ezroadsmod-reset-btn').on('click', function () {
+        if (confirm('Are you sure you want to reset all options to default values? It will reload the webpage!')) {
+          resetOptions();
         }
       });
-
-      // Load preset
-      $(document).on('click', '.ezroadsmod-load-preset-btn', function () {
-        const presetName = $(this).data('preset-name');
-        if (loadCustomPreset(presetName)) {
-          // Update in-memory localOptions
-          const options = getOptions();
-          localOptions.locks = options.locks;
-          localOptions.speeds = options.speeds;
-
-          // Update lock dropdowns
-          $('.road-lock-level').each(function () {
-            const roadId = $(this).data('road-id');
-            const lockSetting = localOptions.locks.find((l) => l.id == roadId);
-            if (lockSetting) $(this).val(lockSetting.lock);
-          });
-
-          // Update speed inputs
-          $('.road-speed').each(function () {
-            const roadId = $(this).data('road-id');
-            const speedSetting = localOptions.speeds.find((s) => s.id == roadId);
-            if (speedSetting) $(this).val(speedSetting.speed);
-          });
-
-          // Refresh the presets list to show the current indicator
-          refreshPresetsList();
-
-          if (WazeToastr?.Alerts) {
-            WazeToastr.Alerts.success(`${scriptName}`, `Preset "${presetName}" loaded!`, false, false, 2000);
-          } else {
-            alert(`${scriptName} Preset "${presetName}" loaded!`);
-          }
-        } else {
-          alert(`${scriptName} Failed to load preset "${presetName}".`);
-        }
-      });
-
-      // Delete preset
-      $(document).on('click', '.ezroadsmod-delete-preset-btn', function () {
-        const presetName = $(this).data('preset-name');
-        if (!confirm(`Are you sure you want to delete preset "${presetName}"?`)) {
-          return;
-        }
-
-        if (deleteCustomPreset(presetName)) {
-          refreshPresetsList();
-          if (WazeToastr?.Alerts) {
-            WazeToastr.Alerts.success(`${scriptName}`, `Preset "${presetName}" deleted!`, false, false, 2000);
-          } else {
-            alert(`${scriptName} Preset "${presetName}" deleted!`);
-          }
-        } else {
-          alert(`${scriptName} Failed to delete preset "${presetName}".`);
-        }
-      });
+      panePresets.append(resetCard);
     });
   };
   function scriptupdatemonitor() {
@@ -5909,47 +6410,19 @@
   scriptupdatemonitor();
   console.log(`${scriptName} initialized.`);
 
-  // CSS styling for U-turn counters and UI (imported from WME Switch Uturns)
-  const ezroadUturnCss = `
-    .ezroad-uturns-info .button-toolbar {
-      padding: 8px;
-    }
-    p.ezroad-uturns-counter {
-      margin-top: 15px;
-      padding-left: 15px;
-    }
-    p.ezroad-uturns-info {
-      border-top: 1px solid #ccc;
-      color: #777;
-      font-size: x-small;
-      margin-top: 15px;
-      padding-top: 10px;
-      text-align: center;
-    }
-    #ezroad-uturns {
-      padding: 16px;
-    }
-    [wz-theme="dark"] #ezroad-uturns-disallow-btn {
-      --wz-button-background-color: var(--always_dark_surface_default) !important;
-    }
-    [wz-theme="dark"] #ezroad-uturns-allow-btn {
-      --wz-button-background-color: var(--always_dark_surface_default) !important;
-    }
-  `;
-  
-  // Inject CSS styling
-  if (document.head) {
-    const styleElement = document.createElement('style');
-    styleElement.textContent = ezroadUturnCss;
-    document.head.appendChild(styleElement);
-  }
-
   // Cached reference to Waze/Model/Graph/Actions/SetTurn, loaded via ensureWazeActionSetTurnLoaded()
   // in WME_EZRoads_Mod_init() (after wme-ready) and on demand if needed.
   let WazeActionSetTurn;
 
   /*
 Changelog
+<strong>Version 2.7.8.2 - 2026-12-06:</strong><br>
+    - Redesigned the sidebar panel into a 3-tab layout (Roads / Options / Presets) with a crimson house header, keybind status strip, and 3px cyan accent bars.<br>
+    - Consolidated all panel CSS into a single id-guarded stylesheet (#wme-ez-panel-styles) using verified WME CSS variables (--background_default, --surface_default, --content_p1/p2/p3, --primary, --hairline) for seamless Light &amp; Dark mode support; also themed the edit-panel lane buttons and node U-turn panel.<br>
+    - Grouped options into 3 collapsible cards with keyboard-accessible headers, persisted tab &amp; collapsed states, and live (active/total) count badges synced with keyboard shortcut toggles.<br>
+    - Fixed checkbox double-firing by binding change handlers directly on &lt;input type="checkbox"&gt; instead of click on parent wrappers.<br>
+    - Fixed out-of-viewport U-turn error ("Couldn't find segment with id ...") by replacing redundant Turns.getTurnsThroughNode() calls with Turns.isTurnAllowed() and adding getNodeUturnsSafe() fallback for partial/edge nodes.<br>
+    - Cleaned up remaining migratable legacy calls: removed $(document).on('bootstrap.wme', ...) and replaced wSeg.isOneWay() / wSeg.isTurnAllowed() with SDK Turns.canEditTurnsThroughNode() and Turns.isTurnAllowed().<br>
 <strong>Version 2.7.8.0 - 2026-12-06:</strong><br>
     - Migrated to WME SDK async mode (getWmeSdk({ mode: 'async' })) across all SDK modules (DataModel, Editing, Map, Shortcuts, State, Sidebar) ahead of WME's Zustand async store transition.<br>
     - Fixed bootstrap ready-state check (State.isReady() method call + wme-ready callback reference) and fixed wme-data-model-objects-changed model name ('segments' instead of 'Segment').<br>
