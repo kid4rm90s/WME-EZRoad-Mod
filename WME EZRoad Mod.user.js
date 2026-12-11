@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         WME EZRoad Mod
 // @namespace    https://greasyfork.org/users/1087400
-// @version      2.7.6.2
+// @version      2.7.8.2
 // @description  Easily update roads
 // @author       https://greasyfork.org/en/users/1087400-kid4rm90s
 // @include 	   /^https:\/\/(www|beta)\.waze\.com\/(?!user\/)(.{2,6}\/)?editor.*$/
@@ -29,8 +29,13 @@
 
 (function main() {
   ('use strict');
-  const updateMessage = `<strong>Version 2.7.6.2 - 2026-09-27:</strong><br>
-    - Bug fixes and performance improvements.<br>
+  const updateMessage = `<strong>Version 2.7.8.2 - 2026-12-06:</strong><br>
+   - Migrated to WME SDK <code>mode: 'async'</code> across all SDK modules ahead of WME's async store transition.<br>
+    - Motorbike-only restriction now applies to all selected segments (instead of only the first), preserves restriction <code>timeFrames</code>, and awaits completion in Quick Update.<br>
+    - Added safe autosave &amp; edit-permission guards across write paths, fixed geometry tooltip rounding, fixed HRCS max lock cap, and optimized segment length/connection checks.<br><br>
+    - Redesigned the sidebar panel into a 3-tab layout (<b>Roads</b> / <b>Options</b> / <b>Presets</b>) using native WME CSS theme tokens for full Light &amp; Dark mode compatibility.<br>
+    - Added collapsible option cards with live active/total badges, persisted tab &amp; collapse state, crimson header, and fixed checkbox label double-firing.<br>
+    - Fixed an error when toggling U-turns on segments with one endpoint outside the viewport.<br><br>
 `;
   const scriptName = GM_info.script.name;
   const scriptVersion = GM_info.script.version;
@@ -38,6 +43,10 @@
   const forumURL = 'https://greasyfork.org/scripts/528552-wme-ezroad-mod/feedback';
   let wmeSDK;
   let roadTypeLocalizedNames = {};
+  const drivableByRoadType = new Map();
+  // Set true while an Auto-apply-to-new-segments pass is running. When set, every
+  // autosave path in the script is suppressed, so auto-applied edits stay unsaved.
+  let _autoApplyInProgress = false;
 
   const roadTypes = [
     { id: 1, name: 'Motorway', value: 3 },
@@ -53,7 +62,7 @@
     { id: 11, name: 'Ferry', value: 15 },
     { id: 12, name: 'Railway', value: 18 },
     { id: 13, name: 'Runway', value: 19 },
-    { id: 14, name: 'Foothpath', value: 5 },
+    { id: 14, name: 'Footpath', value: 5 },
     { id: 15, name: 'Pedestrianised Area', value: 10 },
     { id: 16, name: 'Stairway', value: 16 },
   ];
@@ -96,6 +105,7 @@
     enableUTurn: false,
     restrictExceptMotorbike: false,
     updateLanes: false,
+    autoApplyToNewSegments: false,
     sdkShortcuts: {},
   };
 
@@ -117,27 +127,41 @@
 
   const log = (message) => {
     if (typeof message === 'string') {
-      console.log(`$${scriptName}: ` + message);
+      console.log(`${scriptName}: ` + message);
     } else {
-      console.log(`$${scriptName}: `, message);
+      console.log(`${scriptName}: `, message);
     }
   };
 
   // ===== WME SDK SHORTCUT FORMAT CONVERSION =====
-
+  // The keyCode <-> key-name <-> shortcut-string tables now live in the shared
+  // "WME Key Codes" library (@require above) so every script reads from one
+  // source of truth. A local table that misses a key converts it to "no key",
+  // which silently unassigns the shortcut; the library returns null for anything
+  // it does not understand and covers the raw "modifierMask,keyCode" form WME
+  // actually stores.
   const _KC = (typeof WMEKeyCodes !== 'undefined' && WMEKeyCodes)
     || (typeof unsafeWindow !== 'undefined' && unsafeWindow.WMEKeyCodes)
     || null;
 
-
+  // Which scope the library actually came from — helpful when the same page has
+  // several copies of it (e.g. two scripts each shipping their own @require).
   const _KC_SOURCE = !_KC ? null
     : ((typeof WMEKeyCodes !== 'undefined' && WMEKeyCodes === _KC) ? 'global scope' : 'unsafeWindow');
 
   if (!_KC) {
-    console.error(`$${scriptName}: WMEKeyCodes library NOT loaded — keyboard shortcuts are disabled. Check the @require URL or reinstall the script.`);
+    console.error(`${scriptName}: WMEKeyCodes library NOT loaded — keyboard shortcuts are disabled. Check the @require URL or reinstall the script.`);
   } else {
     log(`WMEKeyCodes v${_KC.VERSION} loaded from ${_KC_SOURCE} (@require) — shortcut keys are converted by the shared library.`);
-
+    // Prove the loaded copy actually converts. A stale or broken file served from
+    // the @require URL would otherwise only surface much later as a shortcut that
+    // appears in WME's list but never fires.
+    const _kcProbe = _KC.normalize('Ctrl+Up');
+    if (_kcProbe.raw === '1,38' && _kcProbe.combo === 'C+\u2191') {
+      log('WMEKeyCodes self-check OK: "Ctrl+Up" -> raw "1,38", combo "C+\u2191"');
+    } else {
+      console.warn(`${scriptName}: WMEKeyCodes self-check FAILED — "Ctrl+Up" gave ${JSON.stringify(_kcProbe)}, expected raw "1,38" / combo "C+↑". The @require URL may be serving an old or broken copy of the library.`);
+    }
   }
 
   // Normalized persistence record: { raw, combo, keys }
@@ -172,7 +196,7 @@
   const _shortcutKeyCandidates = (record) => {
     if (_KC && typeof _KC.comboCandidates === 'function') return _KC.comboCandidates(record);
     if (_KC) {
-      console.warn(`$${scriptName}: WMEKeyCodes v${_KC.VERSION} has no comboCandidates() — update the library, otherwise keys whose display form carries a key name (Ctrl+Up, PageUp, ...) cannot bind. Falling back to the saved spellings.`);
+      console.warn(`${scriptName}: WMEKeyCodes v${_KC.VERSION} has no comboCandidates() — update the library, otherwise keys whose display form carries a key name (Ctrl+Up, PageUp, ...) cannot bind. Falling back to the saved spellings.`);
     }
     return [record.combo, record.keys, record.raw].filter(_isAssignableKeyString);
   };
@@ -198,6 +222,7 @@
     'WME_EZRoad_Mod_SplitSegment': 'SplitSegment',
     'WME_EZRoad_Mod_UpdateLaneCount': 'updateLanes',
     'WME_EZRoad_Mod_validateNodeConnection': 'validateNodeConnection',
+    'WME_EZRoad_Mod_AutoApplyNewSegments': 'autoApplyToNewSegments',
   };
 
   // ===== SDK SHORTCUT DEFINITIONS (data-driven, no hardcoded keys) =====
@@ -208,10 +233,10 @@
   // reassigns the shortcut in WME Settings → Keyboard Shortcuts.
   const _conflictBlockedKeys = new Set();
   // Session-level map: settingsKey → stale combo that getAllShortcuts() still
-  // reports after WME moved that key away (WME SDK bug — originalShortcut is not
-  // cleared on conflict resolution). The poll ignores these until the user
-  // actually changes them (a different combo), so the stale value is never
-  // written back to localStorage.
+  // reports after WME moved that key away (WME SDK bug — originalShortcut was not
+  // cleared on conflict resolution prior to SDK v2.377; kept defensively for older
+  // production builds). The poll ignores these until the user actually changes them
+  // (a different combo), so the stale value is never written back to localStorage.
   const _conflictStaleKeys = new Map();
 
   function buildSDKShortcutDefs() {
@@ -251,32 +276,19 @@
       id: 'EZRoad_Mod_MotorcycleOnlyRestriction',
       description: 'Apply Motorbike-Only Restriction',
       settingsKey: 'MotorcycleOnly',
-      callback: function() {
-        var selection = wmeSDK.Editing.getSelection();
+      callback: async function() {
+        try {
+          const selection = await wmeSDK.Editing.getSelection();
         if (!selection || selection.objectType !== 'segment' || !selection.ids || selection.ids.length === 0) {
           if (WazeToastr?.Alerts) {
             WazeToastr.Alerts.warning(scriptName, 'Please select one or more segments first', false, false, 3000);
           }
           return;
         }
-        applyMotorbikeOnlyRestriction(selection.ids[0]).then(function(result) {
-          if (result === true) {
-            if (WazeToastr?.Alerts) {
-              WazeToastr.Alerts.success(scriptName, 'Motorbike-only restriction applied to ' + selection.ids.length + ' segment(s) \u2713', false, false, 3000);
-            }
-          } else if (result === 'no_permission') {
-            // Warning already shown by applyMotorbikeOnlyRestriction.
-            log(scriptName + ' Motorbike restriction skipped: no EDIT_PROPERTIES permission on segment ' + selection.ids[0]);
-          } else if (result === 'not_supported type') {
-            log(scriptName + ' Segment not supported type, cannot apply motorbike restriction');
-          } else {
-            if (WazeToastr?.Alerts) {
-              WazeToastr.Alerts.warning(scriptName, 'Motorbike-only restriction could not be applied to the selected segment(s).', false, false, 5000);
-            }
-          }
-        }).catch(function(error) {
+          await applyMotorbikeOnlyRestrictionToSegments(selection.ids, { skipAutosave: false });
+        } catch (error) {
           console.error(scriptName + ' Error applying motorbike restriction:', error);
-        });
+        }
       },
     });
     // Split segment shortcut
@@ -346,10 +358,10 @@
       id: 'EZRoad_Mod_AllowNodeUturns',
       description: 'Allow All U-Turns at Node',
       settingsKey: 'AllowNodeUturns',
-      callback: function() {
-        const selection = wmeSDK.Editing.getSelection();
+      callback: async function() {
+        const selection = await wmeSDK.Editing.getSelection();
         if (selection && selection.objectType === 'node' && selection.ids && selection.ids.length > 0) {
-          const result = switchNodeUturn(selection.ids[0], true);
+          const result = await switchNodeUturn(selection.ids[0], true);
           if (result.success && WazeToastr?.Alerts) {
             WazeToastr.Alerts.success(scriptName, result.message, false, false, 3000);
           } else if (!result.success && WazeToastr?.Alerts) {
@@ -366,10 +378,10 @@
       id: 'EZRoad_Mod_DisallowNodeUturns',
       description: 'Disallow All U-Turns at Node',
       settingsKey: 'DisallowNodeUturns',
-      callback: function() {
-        const selection = wmeSDK.Editing.getSelection();
+      callback: async function() {
+        const selection = await wmeSDK.Editing.getSelection();
         if (selection && selection.objectType === 'node' && selection.ids && selection.ids.length > 0) {
-          const result = switchNodeUturn(selection.ids[0], false);
+          const result = await switchNodeUturn(selection.ids[0], false);
           if (result.success && WazeToastr?.Alerts) {
             WazeToastr.Alerts.success(scriptName, result.message, false, false, 3000);
           } else if (!result.success && WazeToastr?.Alerts) {
@@ -386,10 +398,10 @@
       id: 'EZRoad_Mod_ToggleSegmentUturnA',
       description: 'Toggle U-Turn at Segment Direction A',
       settingsKey: 'ToggleSegmentUturnA',
-      callback: function() {
-        const selection = wmeSDK.Editing.getSelection();
+      callback: async function() {
+        const selection = await wmeSDK.Editing.getSelection();
         if (selection && selection.objectType === 'segment' && selection.ids && selection.ids.length > 0) {
-          const result = switchSegmentUturn(selection.ids[0], 'A');
+          const result = await switchSegmentUturn(selection.ids[0], 'A');
           if (result.success && WazeToastr?.Alerts) {
             WazeToastr.Alerts.success(scriptName, result.message, false, false, 3000);
           } else if (!result.success && WazeToastr?.Alerts) {
@@ -406,10 +418,10 @@
       id: 'EZRoad_Mod_ToggleSegmentUturnB',
       description: 'Toggle U-Turn at Segment Direction B',
       settingsKey: 'ToggleSegmentUturnB',
-      callback: function() {
-        const selection = wmeSDK.Editing.getSelection();
+      callback: async function() {
+        const selection = await wmeSDK.Editing.getSelection();
         if (selection && selection.objectType === 'segment' && selection.ids && selection.ids.length > 0) {
-          const result = switchSegmentUturn(selection.ids[0], 'B');
+          const result = await switchSegmentUturn(selection.ids[0], 'B');
           if (result.success && WazeToastr?.Alerts) {
             WazeToastr.Alerts.success(scriptName, result.message, false, false, 3000);
           } else if (!result.success && WazeToastr?.Alerts) {
@@ -464,23 +476,43 @@
       settingsKey: 'validateNodeConnection',
       callback: function() { handleToggle('validateNodeConnection', 'Validate Node Connection'); },
     });
+    defs.push({
+      id: 'EZRoad_Mod_AutoApplyNewSegments',
+      description: 'Auto-apply to new segments',
+      settingsKey: 'autoApplyToNewSegments',
+      callback: function() { handleToggle('autoApplyToNewSegments', 'Auto-apply to new segments'); },
+    });
     return defs;
   }
 
   unsafeWindow.SDK_INITIALIZED.then(initScript);
 
-  function initScript() {
+  async function initScript() {
     wmeSDK = getWmeSdk({
       scriptId: 'wme-ez-roads-mod',
       scriptName: 'EZ Roads Mod',
+      mode: 'async',
     });
       try {
-        wmeSDK.DataModel.Segments.getRoadTypes().forEach(rt => {
+      const sdkRoadTypes = await wmeSDK.DataModel.Segments.getRoadTypes();
+      sdkRoadTypes.forEach((rt) => {
             roadTypeLocalizedNames[rt.id] = rt.localizedName || rt.name;
         });
     } catch (e) {
         log(`Could not load localized road type names: ${e}`);
     }
+
+    // Pre-populate roadType drivability lookup so isNonDrivableType() remains synchronous
+    await Promise.all(
+      roadTypes.map(async (rt) => {
+        try {
+          const isDrivable = await wmeSDK.DataModel.Segments.isRoadTypeDrivable({ roadType: rt.value });
+          drivableByRoadType.set(rt.value, isDrivable);
+        } catch (e) {
+          // Fallback list in isNonDrivableType handles any missing entries
+        }
+      })
+    );
 
     // Build SDK shortcut definitions (after roadTypeLocalizedNames is ready)
     _sdkShortcutDefs = buildSDKShortcutDefs();
@@ -551,35 +583,63 @@
     WME_EZRoads_Mod_bootstrap();
   }
 
-  const getCurrentCountry = () => {
-    return wmeSDK.DataModel.Countries.getTopCountry();
+  const getCurrentCountry = async () => {
+    return await wmeSDK.DataModel.Countries.getTopCountry();
   };
 
-  const getTopCity = () => {
-    return wmeSDK.DataModel.Cities.getTopCity();
+  const getTopCity = async () => {
+    return await wmeSDK.DataModel.Cities.getTopCity();
   };
+
+  const getOrCreateEmptyCity = async () => {
+    const cities = await wmeSDK.DataModel.Cities.getAll();
+    const existing = cities.find((c) => c.isEmpty);
+    if (existing) return existing;
+    return await wmeSDK.DataModel.Cities.addCity({ cityName: '' });
+  };
+
+  async function safeAutosave(label = 'Action') {
+    if (_autoApplyInProgress || !getOptions()?.autosave) return false;
+    try {
+      const canEdit = await wmeSDK.Editing.isEditingAllowed();
+      const unsaved = await wmeSDK.Editing.getUnsavedChangesCount();
+      if (!canEdit || unsaved <= 0) {
+        log(`[${label}] Autosave skipped (isEditingAllowed=${canEdit}, unsavedChanges=${unsaved})`);
+        return false;
+      }
+      await wmeSDK.Editing.save();
+      log(`[${label}] Autosave completed.`);
+      return true;
+    } catch (e) {
+      log(`[${label}] Autosave skipped/failed: ${e.message || e}`);
+      return false;
+    }
+  }
 
   // --- NEW: Helper to get all connected segment IDs ---
-  function getConnectedSegmentIDs(segmentId) {
+  async function getConnectedSegmentIDs(segmentId) {
     // Returns unique IDs of all segments connected to the given segment
-    const segs = [...wmeSDK.DataModel.Segments.getConnectedSegments({ segmentId, reverseDirection: false }), ...wmeSDK.DataModel.Segments.getConnectedSegments({ segmentId, reverseDirection: true })];
-    const ids = segs.map((segment) => segment.id);
+    const [fwdSegs, revSegs] = await Promise.all([
+      wmeSDK.DataModel.Segments.getConnectedSegments({ segmentId, reverseDirection: false }),
+      wmeSDK.DataModel.Segments.getConnectedSegments({ segmentId, reverseDirection: true }),
+    ]);
+    const ids = [...fwdSegs, ...revSegs].map((segment) => segment.id);
     // Remove duplicates
     return [...new Set(ids)];
   }
 
   // --- NEW: Helper to get the first connected segment's address (recursively) ---
-  function getFirstConnectedSegmentAddress(segmentId) {
+  async function getFirstConnectedSegmentAddress(segmentId) {
     const nonMatches = [];
     const segmentIDsToSearch = [segmentId];
-    const hasValidCity = (id) => {
+    const hasValidCity = async (id) => {
       try {
-      const addr = wmeSDK.DataModel.Segments.getAddress({ segmentId: id });
+        const addr = await wmeSDK.DataModel.Segments.getAddress({ segmentId: id });
       // Check if address has a city and the city is not empty
       if (addr && addr.city && addr.city.id) {
-        const city = wmeSDK.DataModel.Cities.getById({ cityId: addr.city.id });
+          const city = await wmeSDK.DataModel.Cities.getById({ cityId: addr.city.id });
           // Ensure city object is fully loaded with name property
-          return city && !city.isEmpty && city.name !== undefined;
+          return Boolean(city && !city.isEmpty && city.name !== undefined);
         }
       } catch (e) {
         log(`Error checking city for segment ${id}: ${e}`);
@@ -588,12 +648,18 @@
     };
     while (segmentIDsToSearch.length > 0) {
       const startSegmentID = segmentIDsToSearch.pop();
-      const connectedSegmentIDs = getConnectedSegmentIDs(startSegmentID);
+      const connectedSegmentIDs = await getConnectedSegmentIDs(startSegmentID);
       log(`Checking connected segments for segment ${startSegmentID}: ${connectedSegmentIDs.join(', ')}`);
 
-      const hasValidCitySegmentId = connectedSegmentIDs.find(hasValidCity);
+      let hasValidCitySegmentId = null;
+      for (const candId of connectedSegmentIDs) {
+        if (await hasValidCity(candId)) {
+          hasValidCitySegmentId = candId;
+          break;
+        }
+      }
       if (hasValidCitySegmentId) {
-        const addr = wmeSDK.DataModel.Segments.getAddress({ segmentId: hasValidCitySegmentId });
+        const addr = await wmeSDK.DataModel.Segments.getAddress({ segmentId: hasValidCitySegmentId });
         log(`Found valid city in connected segment ${hasValidCitySegmentId}`);
         return addr;
       }
@@ -629,6 +695,7 @@
   //   AddableVehicleType                    -> 'EV' | 'MOTORCYCLE' | 'PRIVATE' | 'PUBLIC_TRANSPORTATION' | 'TAXI'
   const ADDABLE_VEHICLE_TYPES = ['EV', 'MOTORCYCLE', 'PRIVATE', 'PUBLIC_TRANSPORTATION', 'TAXI'];
   const UPDATEABLE_RESTRICTION_TYPES = ['BLOCKED', 'FREE', 'TOLL'];
+  const UPDATEABLE_LANE_SCOPES = ['LEFT_LANE', 'MIDDLE_LANE', 'RIGHT_LANE', 'WHOLE_SEGMENT'];
 
   // Converts a read-model SegmentRestriction into the update-model SegmentRestrictionData
   // shape accepted by updateSegment. Existing restrictions that rely on non-addable vehicle
@@ -663,62 +730,86 @@
 
       if (Object.keys(vehicleRules).length === 0) return null;
 
-      return {
+      const rawScope = existing.laneScope || existing.disposition;
+      const laneScope = UPDATEABLE_LANE_SCOPES.includes(rawScope) ? rawScope : 'WHOLE_SEGMENT';
+
+      const result = {
         defaultType: existing.defaultType,
         description: existing.description || null,
         direction: existing.direction || 'BOTH',
-        laneScope: existing.laneScope || 'WHOLE_SEGMENT',
+        laneScope,
         laneType: existing.laneType || null,
         vehicleRules,
       };
+
+      if (Array.isArray(existing.timeFrames) && existing.timeFrames.length > 0) {
+        result.timeFrames = existing.timeFrames.map((tf) => {
+          const { daysOfMonth, ...restTf } = tf || {};
+          return restTf;
+        });
+      }
+
+      return result;
     } catch (e) {
       return null;
     }
   }
 
-  // --- Helper to apply a motorcycle-only restriction to a segment via the WME SDK ---
-  function applyMotorbikeOnlyRestriction(segmentId) {
+  function isIdenticalMotorcycleOnlyRule(rule) {
+    if (!rule || rule.defaultType !== 'BLOCKED') return false;
+    if (rule.direction !== 'BOTH' || rule.laneScope !== 'WHOLE_SEGMENT' || rule.laneType !== null) return false;
+    if (Array.isArray(rule.timeFrames) && rule.timeFrames.length > 0) return false;
+    const keys = Object.keys(rule.vehicleRules || {});
+    if (keys.length !== 1 || keys[0] !== 'FREE') return false;
+    const freeRules = rule.vehicleRules.FREE;
+    if (!Array.isArray(freeRules) || freeRules.length !== 1) return false;
+    const r = freeRules[0];
+    return (
+      Array.isArray(r.vehicleTypes) &&
+      r.vehicleTypes.length === 1 &&
+      r.vehicleTypes[0] === 'MOTORCYCLE' &&
+      !r.minPassengers &&
+      (!r.subscriptions || r.subscriptions.length === 0) &&
+      !r.licensePlateRule
+    );
+  }
+
+  // --- Helper to apply a motorcycle-only restriction to a single segment via the WME SDK ---
+  async function applyMotorbikeOnlyRestriction(segmentId, { skipAutosave = false, quiet = false } = {}) {
     /**
      * Applies a restriction that allows ONLY motorcycles on a segment.
      *
-     * Strategy (BLOCKED default with a FREE exemption, so only motorcycles are allowed):
-     *   - defaultType: 'BLOCKED' => everything is blocked by default.
-     *   - vehicleRules.FREE: [MOTORCYCLE] => motorcycles are exempted (allowed).
-     *     NOTE: With a BLOCKED defaultType the SDK only accepts FREE rules (exemptions);
-     *     listing a BLOCKED rule for the other types is rejected by validation.
-     *   - direction 'BOTH' + laneScope 'WHOLE_SEGMENT' + no timeFrames => applies to the
-     *     entire segment, both directions, all day.
-     *
-     * Existing restrictions are preserved (best-effort conversion to the update shape).
-     * Editing permission is checked via hasPermissions({ segmentId, permission: 'EDIT_PROPERTIES' })
-     * before any update is attempted.
-     *
      * Resolves: true | 'not_supported type' | 'no_permission' | false
      */
-    return new Promise((resolve) => {
-      try {
-        const segment = wmeSDK.DataModel.Segments.getById({ segmentId });
-        if (!segment || isNonDrivableType(segment.roadType)) {
-          const roadTypeName = segment ? roadTypes.find(rt => rt.value === segment.roadType)?.name || 'Unknown' : 'N/A';
-          log(`Segment ${segmentId} not found or pedestrian type ${roadTypeName} (${segment?.roadType || 'N/A'}), cannot apply motorbike restriction`);
-          WazeToastr.Alerts.warning(`${scriptName}`, `Segment not found or "${roadTypeName}" is not supported type, cannot apply motorbike restriction`, false, false, 5000);
-          resolve('not_supported type');
-          return;
+    try {
+      if (!(await wmeSDK.Editing.isEditingAllowed())) {
+        if (!quiet && WazeToastr?.Alerts) {
+          WazeToastr.Alerts.warning(`${scriptName}`, 'Editing is not currently allowed.', false, false, 4000);
+        }
+        return 'no_permission';
+      }
+
+      const segment = await wmeSDK.DataModel.Segments.getById({ segmentId });
+      if (!segment || segment.isDrivable === false || isNonDrivableType(segment.roadType)) {
+        const rtLabel = segment ? roadTypeName(roadTypes.find((rt) => rt.value === segment.roadType) || { value: segment.roadType, name: 'Unknown' }) : 'N/A';
+        log(`Segment ${segmentId} not found or non-drivable type ${rtLabel} (${segment?.roadType || 'N/A'}), cannot apply motorbike restriction`);
+        if (!quiet && WazeToastr?.Alerts) {
+          WazeToastr.Alerts.warning(`${scriptName}`, `Segment not found or "${rtLabel}" is not a supported drivable type; cannot apply motorbike restriction.`, false, false, 5000);
+        }
+        return 'not_supported type';
         }
 
         // Gate: only attempt the update if the current user may edit this segment's properties.
-        if (!wmeSDK.DataModel.Segments.hasPermissions({ segmentId, permission: 'EDIT_PROPERTIES' })) {
+      if (!(await wmeSDK.DataModel.Segments.hasPermissions({ segmentId, permission: 'EDIT_PROPERTIES' }))) {
           log(`Segment ${segmentId} does not grant EDIT_PROPERTIES permission; skipping restriction update`);
+        if (!quiet && WazeToastr?.Alerts) {
           WazeToastr.Alerts.warning(`${scriptName}`, `You do not have permission to edit properties on segment ${segmentId}. Motorbike-only restriction was NOT applied.`, false, false, 5000);
-          resolve('no_permission');
-          return;
+        }
+        return 'no_permission';
         }
 
         log(`Applying motorbike-only restriction to segment ${segmentId} via WME SDK`);
 
-        // Build the BLOCKED restriction that allows only motorcycles.
-        // defaultType 'BLOCKED' blocks everything by default; the FREE rule below
-        // exempts motorcycles so they remain the only allowed vehicle type.
         const motorcycleOnlyRestriction = {
           defaultType: 'BLOCKED',
           description: null,
@@ -737,13 +828,15 @@
           },
         };
 
-        // Preserve existing restrictions (best-effort conversion), then add the new one.
+      // Preserve existing restrictions (best-effort conversion), avoiding duplicate rules.
         const preserved = [];
         let dropped = 0;
         (segment.restrictions || []).forEach((existing) => {
           const converted = toAddableSegmentRestriction(existing);
           if (converted) {
+          if (!isIdenticalMotorcycleOnlyRule(converted)) {
             preserved.push(converted);
+          }
           } else {
             dropped++;
           }
@@ -751,38 +844,85 @@
         const mergedRestrictions = [...preserved, motorcycleOnlyRestriction];
 
         try {
-        wmeSDK.DataModel.Segments.updateSegment({
+        await wmeSDK.DataModel.Segments.updateSegment({
           segmentId,
             restrictions: mergedRestrictions,
           });
         } catch (updateError) {
           log(`Error applying restriction via updateSegment for segment ${segmentId}: ${updateError}`);
-          resolve(false);
-            return;
-          }
+        return false;
+      }
 
-        // Optional autosave (consistent with the rest of the script).
-        const options = getOptions();
-        if (options && options.autosave) {
-          setTimeout(() => {
-            wmeSDK.Editing.save().then(() => {
-              log(`[${scriptName}] Autosave completed after motorbike restriction`);
-            });
-          }, 300);
+      if (!skipAutosave) {
+        await safeAutosave('Motorbike Restriction');
         }
 
         if (dropped > 0) {
           log(`Preserved ${preserved.length} existing restriction(s); dropped ${dropped} that the SDK cannot round-trip`);
-          WazeToastr.Alerts.warning(`${scriptName}`, `Motorbike-only restriction applied. ${dropped} existing restriction(s) could not be preserved via the SDK and were removed.`, false, false, 5000);
+        if (WazeToastr?.Alerts) {
+          WazeToastr.Alerts.warning(`${scriptName}`, `Motorbike-only restriction applied on segment ${segmentId}. ${dropped} existing restriction(s) could not be preserved via the SDK and were removed.`, false, false, 5000);
+        }
         }
 
         log(`Motorbike-only restriction applied to segment ${segmentId} via SDK`);
-                                                      resolve(true);
+      return true;
       } catch (error) {
         log(`Error in applyMotorbikeOnlyRestriction: ${error}`);
-        resolve(false);
+      return false;
+    }
+  }
+
+  // --- Helper to apply motorbike-only restriction across all selected segments ---
+  async function applyMotorbikeOnlyRestrictionToSegments(segmentIds, { skipAutosave = false } = {}) {
+    if (!segmentIds || segmentIds.length === 0) return false;
+    if (!(await wmeSDK.Editing.isEditingAllowed())) {
+      if (WazeToastr?.Alerts) {
+        WazeToastr.Alerts.warning(`${scriptName}`, 'Editing is not currently allowed.', false, false, 4000);
       }
-    });
+      return false;
+    }
+
+    let applied = 0;
+    let noPerm = 0;
+    let unsupported = 0;
+    let failed = 0;
+    const quiet = segmentIds.length > 1;
+
+    for (const segId of segmentIds) {
+      const res = await applyMotorbikeOnlyRestriction(segId, { skipAutosave: true, quiet });
+      if (res === true) applied++;
+      else if (res === 'no_permission') noPerm++;
+      else if (res === 'not_supported type') unsupported++;
+      else failed++;
+    }
+
+    if (applied > 0 && !skipAutosave) {
+      await safeAutosave('Motorbike Restriction');
+    }
+
+    if (applied === segmentIds.length) {
+      if (WazeToastr?.Alerts) {
+        WazeToastr.Alerts.success(`${scriptName}`, `Motorbike-only restriction applied to ${applied} segment(s) \u2713`, false, false, 3000);
+      }
+    } else if (applied > 0) {
+      const skippedNotes = [];
+      if (noPerm > 0) skippedNotes.push(`${noPerm} no permission`);
+      if (unsupported > 0) skippedNotes.push(`${unsupported} unsupported type`);
+      if (failed > 0) skippedNotes.push(`${failed} failed`);
+      if (WazeToastr?.Alerts) {
+        WazeToastr.Alerts.warning(`${scriptName}`, `Motorbike-only restriction applied to ${applied}/${segmentIds.length} segment(s) (${skippedNotes.join(', ')}).`, false, false, 5000);
+      }
+    } else if (quiet && WazeToastr?.Alerts) {
+      // Single-segment warnings were already shown when !quiet
+      const reason = noPerm === segmentIds.length
+        ? 'no edit permission on selected segments'
+        : unsupported === segmentIds.length
+          ? 'selected segments are not supported drivable types'
+          : 'could not be applied via the WME SDK';
+      WazeToastr.Alerts.warning(`${scriptName}`, `Motorbike-only restriction skipped (${reason}).`, false, false, 5000);
+    }
+
+    return applied > 0;
   }
 
   // ===== Elevation Adjust Shortcuts =====
@@ -807,11 +947,18 @@
    *
    * @param {number} delta - +1 to raise one level, -1 to lower one level.
    */
-  function adjustElevation(delta) {
-    const selection = wmeSDK.Editing.getSelection();
+  async function adjustElevation(delta) {
+    const selection = await wmeSDK.Editing.getSelection();
     if (selection?.objectType !== 'segment' || !selection.ids?.length) {
       if (WazeToastr?.Alerts) {
         WazeToastr.Alerts.warning(scriptName, 'Please select one or more segments first', false, false, 3000);
+      }
+      return;
+    }
+
+    if (!(await wmeSDK.Editing.isEditingAllowed())) {
+      if (WazeToastr?.Alerts) {
+        WazeToastr.Alerts.warning(scriptName, 'Editing is not currently allowed.', false, false, 3000);
       }
       return;
     }
@@ -821,11 +968,11 @@
     let atLimit = 0;
     let failed = 0;
 
-    selection.ids.forEach((segmentId) => {
-      const segment = wmeSDK.DataModel.Segments.getById({ segmentId });
+    for (const segmentId of selection.ids) {
+      const segment = await wmeSDK.DataModel.Segments.getById({ segmentId });
       if (!segment) {
         failed++;
-        return;
+        continue;
       }
 
       const from = typeof segment.elevationLevel === 'number' ? segment.elevationLevel : 0;
@@ -834,20 +981,20 @@
       // Already on the limit: nothing to change, and no reason to record an edit.
       if (to === from) {
         atLimit++;
-        return;
+        continue;
       }
 
       try {
-        wmeSDK.DataModel.Segments.updateSegment({ segmentId, elevationLevel: to });
+        await wmeSDK.DataModel.Segments.updateSegment({ segmentId, elevationLevel: to });
 
         // Read back: only trust the level the data model actually holds.
-        const stored = wmeSDK.DataModel.Segments.getById({ segmentId });
+        const stored = await wmeSDK.DataModel.Segments.getById({ segmentId });
         appliedLevels.push(typeof stored?.elevationLevel === 'number' ? stored.elevationLevel : to);
       } catch (error) {
         failed++;
         log(`[Elevation] Segment ${segmentId}: ${from} -> ${to} rejected (${error})`);
       }
-    });
+    }
 
     const verb = raising ? 'increased' : 'decreased';
     const limit = raising ? ELEVATION_MAX : ELEVATION_MIN;
@@ -879,11 +1026,7 @@
     }
     log(`[Elevation] ${summary}`);
 
-    // Honour the script-wide "Autosave on Action" option, as the other action
-    // shortcuts (e.g. motorbike restriction) do.
-    if (getOptions()?.autosave) {
-      wmeSDK.Editing.save().then(() => log('[Elevation] Autosave completed'));
-    }
+    await safeAutosave('Elevation');
   }
 
   const saveOptions = (options) => {
@@ -892,7 +1035,13 @@
   };
 
   const getOptions = () => {
-    const savedOptions = JSON.parse(window.localStorage.getItem('WME_EZRoads_Mod_Options')) || {};
+    let savedOptions = {};
+    try {
+      savedOptions = JSON.parse(window.localStorage.getItem('WME_EZRoads_Mod_Options')) || {};
+    } catch (e) {
+      log(`Failed to parse saved options from localStorage, falling back to defaults: ${e}`);
+      savedOptions = {};
+    }
     // Deep merge for locks and speeds arrays
     const mergeById = (defaults, saved, key) => {
       if (!Array.isArray(defaults)) return defaults;
@@ -957,8 +1106,12 @@
   };
 
   const getCustomPresets = () => {
-    const presets = JSON.parse(window.localStorage.getItem('WME_EZRoads_Mod_CustomPresets')) || {};
-    return presets;
+    try {
+      return JSON.parse(window.localStorage.getItem('WME_EZRoads_Mod_CustomPresets')) || {};
+    } catch (e) {
+      log(`Failed to parse custom presets from localStorage: ${e}`);
+      return {};
+    }
   };
 
   const getCurrentPresetName = () => {
@@ -1034,14 +1187,25 @@
           newOpts.copySegmentAttributes = true;
           saveOptions(newOpts);
         }
-      } else if (optionKey !== 'autosave' && optionKey !== 'showSegmentLength' && optionKey !== 'checkGeometryIssues' && optionKey !== 'validateNodeConnection' && optionKey !== 'restrictExceptMotorbike') {
-        // If any other checkbox (except autosave, showSegmentLength, checkGeometryIssues, validateNodeConnection, restrictExceptMotorbike) is checked, uncheck copySegmentAttributes
+      } else if (optionKey !== 'autosave' && optionKey !== 'showSegmentLength' && optionKey !== 'checkGeometryIssues' && optionKey !== 'validateNodeConnection' && optionKey !== 'restrictExceptMotorbike' && optionKey !== 'autoApplyToNewSegments') {
+        // If any other checkbox (except autosave, showSegmentLength, checkGeometryIssues, validateNodeConnection, restrictExceptMotorbike, autoApplyToNewSegments) is checked, uncheck copySegmentAttributes
         if (options[optionKey]) {
           $('#copySegmentAttributes').prop('checked', false);
           const newOpts = getOptions();
           newOpts.copySegmentAttributes = false;
           saveOptions(newOpts);
         }
+      }
+      
+      // Sync lock/speed controls & option group counts when toggled via shortcut
+      if (optionKey === 'setLock') {
+        $('.road-lock-level').prop('disabled', !options[optionKey]);
+      }
+      if (optionKey === 'updateSpeed') {
+        $('.road-speed').prop('disabled', !options[optionKey]);
+      }
+      if (typeof window._ezroadRefreshCounts === 'function') {
+        window._ezroadRefreshCounts();
       }
       
       // Handle Segment Length / Geometry Check / Segment Connection toggle
@@ -1061,27 +1225,38 @@
   }
   
 
-  const WME_EZRoads_Mod_bootstrap = () => {
-    if (!document.getElementById('edit-panel') || !wmeSDK.DataModel.Countries.getTopCountry()) {
+  const WME_EZRoads_Mod_bootstrap = async () => {
+    let topCountry = null;
+    try {
+      topCountry = await wmeSDK.DataModel.Countries.getTopCountry();
+    } catch (e) {
+      topCountry = null;
+    }
+
+    if (!document.getElementById('edit-panel') || !topCountry) {
       setTimeout(WME_EZRoads_Mod_bootstrap, 250);
       return;
     }
 
-    if (wmeSDK.State.isReady) {
-      WME_EZRoads_Mod_init();
+    if (await wmeSDK.State.isReady()) {
+      await WME_EZRoads_Mod_init();
     } else {
-      wmeSDK.Events.once({ eventName: 'wme-ready' }).then(WME_EZRoads_Mod_init());
+      wmeSDK.Events.once({ eventName: 'wme-ready' }).then(() => WME_EZRoads_Mod_init());
     }
   };
 
   let openPanel;
 
-  const WME_EZRoads_Mod_init = () => {
+  const WME_EZRoads_Mod_init = async () => {
     log('Initing');
+
+    // Pre-load legacy WazeActionSetTurn once WME is ready (used only for U-turn writes,
+    // which SDK DataModel.Turns.updateTurn does not yet support).
+    ensureWazeActionSetTurnLoaded();
 
     // Initialize all WME SDK shortcuts (feature toggles + actions) using unified pattern
     // Replaces legacy W.accelerators system for all 30+ shortcuts
-    initializeSDKShortcuts();
+    await initializeSDKShortcuts();
     // Auto-save SDK shortcut key changes on page unload + polling
     window.addEventListener('beforeunload', checkSDKShortcutsChanged);
     setInterval(checkSDKShortcutsChanged, 5000);
@@ -1103,7 +1278,7 @@
           chip.addEventListener('click', function () {
             // Log every chip click for debugging
             log(`${scriptName} Chip clicked: value=` + chip.getAttribute('value') + ', checked=' + chip.getAttribute('checked'));
-            setTimeout(() => {
+            setTimeout(async () => {
               // Only act if this chip is now the selected one (checked="")
               if (chip.getAttribute('checked') === '') {
                 const rtValue = parseInt(chip.getAttribute('value'), 10);
@@ -1115,9 +1290,13 @@
                 if (typeof updateRoadTypeRadios === 'function') {
                   updateRoadTypeRadios(rtValue);
                 }
-                const selection = wmeSDK.Editing.getSelection();
+                try {
+                  const selection = await wmeSDK.Editing.getSelection();
                 if (selection && selection.objectType === 'segment') {
-                  wmeSDK.Editing.setSelection({ selection });
+                    await wmeSDK.Editing.setSelection({ selection });
+                  }
+                } catch (e) {
+                  log(`Chip selection reselect error: ${e}`);
                 }
                 setTimeout(() => {
                   log(`${scriptName} Calling handleUpdate() after chip click for roadType value: ` + rtValue);
@@ -1189,11 +1368,19 @@
     }
 
     // Initialize segment length display layer
-    initSegmentLengthLayer();
+    await initSegmentLengthLayer();
 
-    // Inject Dashboard Buttons
-    setInterval(addGeometryFixButton, 2000);
-    setInterval(addConnectionCheckButton, 2000);
+    // Inject Dashboard Buttons (stop polling once mounted)
+    const geoBtnInterval = setInterval(async () => {
+      await addGeometryFixButton();
+      if (document.getElementById('ezroad-fix-geometry-btn')) clearInterval(geoBtnInterval);
+    }, 2000);
+    const connBtnInterval = setInterval(() => {
+      addConnectionCheckButton();
+      if (document.getElementById('ezroad-connection-btn')) clearInterval(connBtnInterval);
+    }, 2000);
+    await addGeometryFixButton();
+    addConnectionCheckButton();
 
     log('Completed Init');
   };
@@ -1283,7 +1470,7 @@
    * @param {Array} allSegments - Array of all segments for proximity check
    * @returns {Object} { hasIssue: boolean, details: Array }
    */
-  function checkSegmentConnection(segment, radiusMeters = 5, allSegments = []) {
+  async function checkSegmentConnection(segment, radiusMeters = 5, allSegments = []) {
     if (!segment || !segment.geometry || !segment.geometry.coordinates) {
       return { hasIssue: false, details: [] };
     }
@@ -1299,22 +1486,11 @@
     // Initialize distance cache on first call per rebuild cycle
     if (!_nodeDistanceCache) _nodeDistanceCache = new Map();
 
-    /**
-     * Checks if a node is truly dangling (no other segments connected to it).
-     * Uses the pre-built _nodeConnectionMap (built from ALL segments' fromNodeId/toNodeId)
-     * instead of node.connectedSegmentIds, which may be incomplete during panning.
-     * A node is dangling if it has ≤1 segment connected (i.e. only the current segment).
-     */
     function isNodeDangling(nodeId) {
       const count = _nodeConnectionMap ? _nodeConnectionMap.get(nodeId) : 0;
       return !count || count <= 1;
     }
 
-    /**
-     * Checks if a node is "partial" (data incomplete — at the edge of the loaded area).
-     * Matches WME Validator's check: W.model.nodes.getObjectById().attributes.partial
-     * Partial nodes may have unloaded connected segments, so connection checks should be skipped.
-     */
     function isNodePartial(nodeId) {
       try {
         if (typeof W !== 'undefined' && W.model && W.model.nodes) {
@@ -1327,12 +1503,7 @@
       return false;
     }
 
-    /**
-     * Gets or computes the closest distance from a node to any other drivable segment.
-     * Applies elevation and drivability filters (matching WME Validator 107/108).
-     * Cached per nodeId to avoid redundant O(n) scans.
-     */
-    function getNodeClosestDistance(nodeId) {
+    async function getNodeClosestDistance(nodeId) {
       if (_nodeDistanceCache.has(nodeId)) {
         return _nodeDistanceCache.get(nodeId);
       }
@@ -1340,7 +1511,7 @@
       let distance = null;
       let coords = null;
       try {
-        const node = wmeSDK.DataModel.Nodes.getById({ nodeId });
+        const node = await wmeSDK.DataModel.Nodes.getById({ nodeId });
         if (node && node.geometry && node.geometry.coordinates) {
           coords = node.geometry.coordinates;
           const nodePoint = turf.point(coords);
@@ -1355,10 +1526,6 @@
       return result;
     }
 
-    // Helper: compute the direction angle (radians) at the node from the segment's geometry.
-    // For side A (fromNode), segment runs coords[0] → coords[1].
-    // For side B (toNode), segment runs coords[last-1] → coords[last]; we use the reversed
-    // direction (from node backward) to keep the perpendicular placement consistent.
     function getSegmentAngleAtNode(side, geometryCoords) {
       const coords = geometryCoords;
       if (side === 'A') {
@@ -1373,7 +1540,7 @@
     if (segment.fromNodeId != null) {
       const nodeId = segment.fromNodeId;
       if (!isNodePartial(nodeId) && isNodeDangling(nodeId)) {
-        const cached = getNodeClosestDistance(nodeId);
+        const cached = await getNodeClosestDistance(nodeId);
         if (cached.distance !== null && cached.distance <= radiusMeters && cached.coordinates) {
           issues.push({
             side: 'A',
@@ -1391,7 +1558,7 @@
     if (segment.toNodeId != null) {
       const nodeId = segment.toNodeId;
       if (!isNodePartial(nodeId) && isNodeDangling(nodeId)) {
-        const cached = getNodeClosestDistance(nodeId);
+        const cached = await getNodeClosestDistance(nodeId);
         if (cached.distance !== null && cached.distance <= radiusMeters && cached.coordinates) {
           issues.push({
             side: 'B',
@@ -1448,7 +1615,7 @@
           segmentElevation !== otherSeg.elevationLevel) return;
 
       // Skip non-drivable segments in proximity check — matches WME Validator
-      if (isNonDrivableType(otherSeg.roadType)) return;
+      if (otherSeg.isDrivable === false || isNonDrivableType(otherSeg.roadType)) return;
 
       try {
         const coords = otherSeg.geometry.coordinates;
@@ -1498,6 +1665,7 @@
   let isMapMoving = false;
   let updateFrameRequest = null;
   let moveEndTimer = null;
+  let _overlayRenderGen = 0;
 
   // Define helper functions first
   function clearSegmentLengthDisplay() {
@@ -1508,7 +1676,8 @@
   }
 
   // Rebuild segment data and create new labels (expensive - only on zoom/data changes)
-  function rebuildSegmentLengthDisplay() {
+  async function rebuildSegmentLengthDisplay() {
+    const gen = ++_overlayRenderGen;
     const options = getOptions();
 
     // Update dashboard count if exists (even if hidden)
@@ -1519,59 +1688,60 @@
       return;
     }
 
-    clearSegmentLengthDisplay();
-
-    // Clear per-rebuild caches for segment connection validation
-    _nodeConnectionMap = null;
-    _nodeDistanceCache = null;
-
     if (typeof turf === 'undefined') {
       log('ERROR: Turf.js is not loaded!');
       return;
     }
 
-    // Build node connection map from ALL loaded segments
-    // (using fromNodeId/toNodeId instead of node.connectedSegmentIds,
-    //  which may be incomplete during panning).
-    // Maps each nodeId to the count of segments connected to it.
-    try {
-      _nodeConnectionMap = new Map();
-      const allSegments = wmeSDK.DataModel.Segments.getAll();
-      for (const seg of allSegments) {
-        if (seg.fromNodeId != null) {
-          _nodeConnectionMap.set(seg.fromNodeId, (_nodeConnectionMap.get(seg.fromNodeId) || 0) + 1);
-        }
-        if (seg.toNodeId != null) {
-          _nodeConnectionMap.set(seg.toNodeId, (_nodeConnectionMap.get(seg.toNodeId) || 0) + 1);
-        }
-      }
-    } catch (e) {
-      log(`Error building node connection map: ${e}`);
-      _nodeConnectionMap = new Map();
-    }
-
     let issueCount = 0; // Count for geometry nodes near endpoints (📍 pin icon - bug button)
     const segmentsWithIssues = new Set(); // Track unique segments with geometry node issues
     let connectionIssueCount = 0; // Count for segment connection issues (⚠️ warning icon)
-    const segmentsWithConnectionIssues = new Set(); // Track unique segments with connection issues
+    const segmentsWithConnectionIssues = new Map(); // Map<segmentId, geometry>
 
     try {
-      const currentZoom = wmeSDK.Map.getZoomLevel();
+      const currentZoom = await wmeSDK.Map.getZoomLevel();
+      if (gen !== _overlayRenderGen) return;
+
       // Check if any feature can be shown at this zoom level
       const canShowGeometry = options.checkGeometryIssues && currentZoom >= 18;
       const canShowLength = options.showSegmentLength && currentZoom >= 18;
       const canShowConnection = options.validateNodeConnection && currentZoom >= 16;
       if (!canShowGeometry && !canShowLength && !canShowConnection) {
+        clearSegmentLengthDisplay();
+        if (countBadge) countBadge.style.display = 'none';
+        try {
+          await wmeSDK.Map.removeAllFeaturesFromLayer({ layerName: CONNECTION_HIGHLIGHT_LAYER });
+        } catch (e) { /* layer may not exist yet */ }
+        return;
+      }
+
+      const [allSegments, extent] = await Promise.all([
+        wmeSDK.DataModel.Segments.getAll(),
+        wmeSDK.Map.getMapExtent(),
+      ]);
+      if (gen !== _overlayRenderGen) return;
+
+      if (!extent || !allSegments || allSegments.length === 0) {
+        clearSegmentLengthDisplay();
         if (countBadge) countBadge.style.display = 'none';
         return;
       }
 
-      const allSegments = wmeSDK.DataModel.Segments.getAll();
-      let extent = wmeSDK.Map.getMapExtent();
+      clearSegmentLengthDisplay();
 
-      if (!extent || !allSegments || allSegments.length === 0) {
-        if (countBadge) countBadge.style.display = 'none';
-        return;
+      // Clear & rebuild per-cycle caches for segment connection validation only when needed
+      _nodeConnectionMap = null;
+      _nodeDistanceCache = null;
+      if (canShowConnection && options.validateNodeConnection) {
+        _nodeConnectionMap = new Map();
+        for (const seg of allSegments) {
+          if (seg.fromNodeId != null) {
+            _nodeConnectionMap.set(seg.fromNodeId, (_nodeConnectionMap.get(seg.fromNodeId) || 0) + 1);
+          }
+          if (seg.toNodeId != null) {
+            _nodeConnectionMap.set(seg.toNodeId, (_nodeConnectionMap.get(seg.toNodeId) || 0) + 1);
+          }
+        }
       }
 
       const mapBounds = {
@@ -1581,28 +1751,24 @@
         north: extent[3],
       };
 
-      // Pre-filter segments to only those overlapping the viewport.
-      // This is essential for the connection check to avoid checking
-      // segments across the entire map (potentially 10,000s).
-      // Uses a bounding-box overlap test so segments that merely cross the
-      // viewport (all vertices outside) are still included.
       const viewportSegments = allSegments.filter((seg) =>
         segmentOverlapsBounds(seg, mapBounds.west, mapBounds.south, mapBounds.east, mapBounds.north)
       );
 
-      // Use a DocumentFragment to batch DOM insertions (Performance optimization)
       const fragment = document.createDocumentFragment();
+      const newLabelCache = [];
 
-      viewportSegments.forEach((segment) => {
+      for (const segment of viewportSegments) {
+        if (gen !== _overlayRenderGen) return;
         try {
           const geometry = segment.geometry;
           if (!geometry || !geometry.coordinates || geometry.coordinates.length < 2) {
-            return;
+            continue;
           }
 
             // Skip roundabouts (segments that are part of a junction)
             if (segment.junctionId !== null) {
-              return;
+            continue;
             }
 
           // 1. Check for geometry nodes near endpoints
@@ -1611,12 +1777,12 @@
             if (geoResult.hasIssue) {
               let hasVisibleIssue = false;
               geoResult.details.forEach((issue) => {
-                // Check visibility
                 if (issue.coordinates[0] < mapBounds.west || issue.coordinates[0] > mapBounds.east || issue.coordinates[1] < mapBounds.south || issue.coordinates[1] > mapBounds.north) {
                   return;
                 }
 
                 hasVisibleIssue = true;
+                const distVal = issue.distanceToA ?? issue.distanceToB ?? 0;
 
                 const pinDiv = document.createElement('div');
                 pinDiv.innerHTML = '📍'; // Pin icon
@@ -1628,11 +1794,11 @@
                 pinDiv.style.justifyContent = 'center';
                 pinDiv.style.fontSize = '30px';
                 pinDiv.style.pointerEvents = 'none';
-                pinDiv.title = `Node too close to ${issue.closeTo === 'A' ? 'start' : 'end'}: ${Math.round(issue.distanceToA || issue.distanceToB * 10) / 10}m`;
+                pinDiv.title = `Node too close to ${issue.closeTo === 'A' ? 'start' : 'end'}: ${Math.round(distVal * 10) / 10}m`;
 
                 fragment.appendChild(pinDiv);
 
-                segmentLabelCache.push({
+                newLabelCache.push({
                   lon: issue.coordinates[0],
                   lat: issue.coordinates[1],
                   labelDiv: pinDiv,
@@ -1640,7 +1806,6 @@
                   offsetY: 30, // Shift up (full height)
                 });
               });
-                            // Count unique segments with visible issues
               if (hasVisibleIssue) {
                 segmentsWithIssues.add(segment.id);
               }
@@ -1648,30 +1813,24 @@
           }
 
           // 2. Check for segment connection issues (dangling node near another segment)
-          // Skip non-drivable segments (footpath, pedestrian, stairway, ferry, railway, runway)
-          // Skip very short segments (< connectionCheckRadius) — follows WME Validator 107/108 pattern
-          if (canShowConnection && options.validateNodeConnection && !isNonDrivableType(segment.roadType)) {
-            const segLength = turf.length(turf.lineString(geometry.coordinates), { units: 'meters' });
+          const segIsDrivable = segment.isDrivable !== false && !isNonDrivableType(segment.roadType);
+          if (canShowConnection && options.validateNodeConnection && segIsDrivable) {
+            const segLength = typeof segment.length === 'number'
+              ? segment.length
+              : turf.length(turf.lineString(geometry.coordinates), { units: 'meters' });
             if (segLength >= options.connectionCheckRadius) {
-            // Use allSegments (not viewportSegments) for proximity check to match
-            // WME Validator's approach (getAll()), ensuring nearby segments just outside
-            // the viewport are still detected.
-            const connResult = checkSegmentConnection(segment, options.connectionCheckRadius, allSegments);
+              const connResult = await checkSegmentConnection(segment, options.connectionCheckRadius, allSegments);
+              if (gen !== _overlayRenderGen) return;
             if (connResult.hasIssue) {
-              // Always mark the segment for highlight — the segment itself is visible
-              // (it passed the viewportSegments filter), even if the problematic node
-              // is off-screen. Matches WME Validator behavior.
-              segmentsWithConnectionIssues.add(segment.id);
+                segmentsWithConnectionIssues.set(segment.id, geometry);
 
               connResult.details.forEach((issue) => {
-                // Skip the warning icon only if the exact node is outside the viewport
-                // (icon would be off-screen), but the highlight remains.
                 if (issue.coordinates[0] < mapBounds.west || issue.coordinates[0] > mapBounds.east || issue.coordinates[1] < mapBounds.south || issue.coordinates[1] > mapBounds.north) {
                   return;
                 }
 
                 const warnDiv = document.createElement('div');
-                warnDiv.innerHTML = '<i class="w-icon w-icon-avoid-highways" style="font-size: 30px; color: red; background: rgba(255, 255, 255, 0.5)"></i>'; // Warning icon
+                  warnDiv.innerHTML = '<i class="w-icon w-icon-avoid-highways" style="font-size: 30px; color: red; background: rgba(255, 255, 255, 0.5)"></i>';
                 warnDiv.style.position = 'absolute';
                 warnDiv.style.width = '24px';
                 warnDiv.style.height = '24px';
@@ -1679,35 +1838,36 @@
                 warnDiv.style.alignItems = 'center';
                 warnDiv.style.justifyContent = 'center';
                 warnDiv.style.fontSize = '24px';
-                warnDiv.style.pointerEvents = 'auto'; // Enable hover for native tooltip
+                  warnDiv.style.pointerEvents = 'auto';
                 warnDiv.title = `Segment ${issue.side} side disconnected but only ${Math.round(issue.distance * 10) / 10}m from another segment`;
 
                 fragment.appendChild(warnDiv);
 
-                segmentLabelCache.push({
+                  newLabelCache.push({
                   lon: issue.coordinates[0],
                   lat: issue.coordinates[1],
                   labelDiv: warnDiv,
-                  offsetX: 12, // Base center of 24px; may be adjusted dynamically
-                  offsetY: 24, // Base shift up; may be adjusted dynamically
-                  angle: issue.angle, // Segment direction at node, for perpendicular offset
+                    offsetX: 12,
+                    offsetY: 24,
+                    angle: issue.angle,
                 });
               });
             }
-            } // closes segLength >= connectionCheckRadius guard
+            }
           }
 
           // 3. Show Segment Length
           if (canShowLength && options.showSegmentLength) {
-            const line = turf.lineString(geometry.coordinates);
-            const lengthMeters = turf.length(line, { units: 'meters' });
+            const lengthMeters = typeof segment.length === 'number'
+              ? segment.length
+              : turf.length(turf.lineString(geometry.coordinates), { units: 'meters' });
 
             if (lengthMeters <= 20) {
+              const line = turf.lineString(geometry.coordinates);
               const midPointFeature = turf.along(line, lengthMeters / 2, { units: 'meters' });
               const midCoords = midPointFeature.geometry.coordinates;
 
               if (midCoords[0] >= mapBounds.west && midCoords[0] <= mapBounds.east && midCoords[1] >= mapBounds.south && midCoords[1] <= mapBounds.north) {
-                // Create label element
                 const labelDiv = document.createElement('div');
                 labelDiv.style.position = 'absolute';
                 labelDiv.style.width = '30px';
@@ -1725,7 +1885,7 @@
 
                 fragment.appendChild(labelDiv);
 
-                segmentLabelCache.push({
+                newLabelCache.push({
                   lon: midCoords[0],
                   lat: midCoords[1],
                   labelDiv: labelDiv,
@@ -1738,35 +1898,32 @@
         } catch (err) {
           // Silent error handling
         }
-      });
+      }
 
-      // Batch append all elements to the DOM
+      if (gen !== _overlayRenderGen) return;
+
+      segmentLabelCache = newLabelCache;
       segmentLengthContainer.appendChild(fragment);
 
-      // Update positions after creating labels
-      updateSegmentLabelPositions();
+      await updateSegmentLabelPositions(gen);
+      if (gen !== _overlayRenderGen) return;
 
-        // Get final counts
-      issueCount = segmentsWithIssues.size; // Number of segments with geometry node issues
-      connectionIssueCount = segmentsWithConnectionIssues.size; // Number of segments with connection issues
-      // Update badge count and icon color for bug icon (geometry nodes near endpoints only - 📍 pin icon)
+      issueCount = segmentsWithIssues.size;
+      connectionIssueCount = segmentsWithConnectionIssues.size;
+
       if (countBadge) {
         if (issueCount > 0 && options.checkGeometryIssues) {
           countBadge.value = issueCount;
           countBadge.style.display = 'inline-flex';
-
-          // Update bug icon color to red when issues found
           const bugIcon = document.getElementById('ezroad-bug-icon');
           if (bugIcon) bugIcon.style.color = '#ff3333ff';
         } else {
           countBadge.style.display = 'none';
-
-          // Update bug icon color to default blue when no issues
           const bugIcon = document.getElementById('ezroad-bug-icon');
           if (bugIcon) bugIcon.style.color = '#33CCFF';
         }
       }
-      // Update badge count for connection validation (⚠️ warning icon)
+
       const connBadge = document.getElementById('ezroad-connection-error-count');
       if (connBadge) {
         if (connectionIssueCount > 0 && options.validateNodeConnection) {
@@ -1780,27 +1937,29 @@
           if (connIcon) connIcon.style.color = '#33CCFF';
         }
       }
+
       // Highlight segments with connection issues on the map
       try {
-        wmeSDK.Map.removeAllFeaturesFromLayer({ layerName: CONNECTION_HIGHLIGHT_LAYER });
+        await wmeSDK.Map.removeAllFeaturesFromLayer({ layerName: CONNECTION_HIGHLIGHT_LAYER });
       } catch (e) { /* layer may not exist yet */ }
+
+      if (gen !== _overlayRenderGen) return;
 
       if (connectionIssueCount > 0 && options.validateNodeConnection) {
         const highlightFeatures = [];
-        segmentsWithConnectionIssues.forEach((segId) => {
-          const seg = wmeSDK.DataModel.Segments.getById({ segmentId: segId });
-          if (seg && seg.geometry) {
+        segmentsWithConnectionIssues.forEach((geom, segId) => {
+          if (geom) {
             highlightFeatures.push({
               type: 'Feature',
               id: `conn_highlight_${segId}`,
-              geometry: seg.geometry,
+              geometry: geom,
               properties: { featureType: 'connectionHighlight' },
             });
           }
         });
         if (highlightFeatures.length > 0) {
           try {
-            wmeSDK.Map.addFeaturesToLayer({
+            await wmeSDK.Map.addFeaturesToLayer({
               layerName: CONNECTION_HIGHLIGHT_LAYER,
               features: highlightFeatures,
             });
@@ -1816,30 +1975,30 @@
   }
 
   // Fast position update - only updates pixel positions of existing labels
-  function updateSegmentLabelPositions() {
+  async function updateSegmentLabelPositions(gen = _overlayRenderGen) {
     if (!segmentLengthContainer || segmentLabelCache.length === 0) {
       return;
     }
 
     try {
-      segmentLabelCache.forEach((cached) => {
-        const pixel = wmeSDK.Map.getMapPixelFromLonLat({
+      const snapshot = segmentLabelCache.slice();
+      let zoom = 19;
+      try {
+        zoom = await wmeSDK.Map.getZoomLevel();
+      } catch (e) {
+        zoom = 19;
+      }
+
+      const pixels = await Promise.all(
+        snapshot.map((cached) =>
+          wmeSDK.Map.getMapPixelFromLonLat({
           lonLat: { lon: cached.lon, lat: cached.lat },
-        });
+          }).catch(() => null)
+        )
+      );
 
-        if (pixel && typeof pixel.x === 'number' && typeof pixel.y === 'number') {
-          let offX = cached.offsetX || 15;
-          let offY = cached.offsetY || 35;
+      if (gen !== _overlayRenderGen) return;
 
-          // If the label has a segment direction angle, offset perpendicular to the
-          // segment so the icon sits beside it rather than on top of it.
-          if (cached.angle !== undefined) {
-            // Perpendicular to the right of the segment direction in screen space.
-            // Geo y is inverted in screen (y-down), so negate the geo angle.
-            const screenAngle = -cached.angle + Math.PI / 2; // 90° clockwise
-            // Dynamic offset based on zoom level — further out at higher zooms
-            let zoom;
-            try { zoom = wmeSDK.Map.getZoomLevel(); } catch (e) { zoom = 19; }
             const perpDist = zoom >= 22 ? 40 :
                             zoom === 21 ? 35 :
                             zoom === 20 ? 30 :
@@ -1847,9 +2006,16 @@
                             zoom === 18 ? 20 :
                             zoom === 17 ? 15 :
                                           10; // zoom 16 and below
+
+      snapshot.forEach((cached, idx) => {
+        const pixel = pixels[idx];
+        if (pixel && typeof pixel.x === 'number' && typeof pixel.y === 'number') {
+          let offX = cached.offsetX || 15;
+          let offY = cached.offsetY || 35;
+
+          if (cached.angle !== undefined) {
+            const screenAngle = -cached.angle + Math.PI / 2; // 90° clockwise
             offX += Math.cos(screenAngle) * perpDist;
-            // Negate Y because offY is subtracted (top = pixel.y - offY), so
-            // to move in the positive screen-y (down) direction, offY must decrease.
             offY += -Math.sin(screenAngle) * perpDist;
           }
 
@@ -1863,7 +2029,7 @@
   }
 
   // Poll for map changes and update display
-  function checkAndUpdate() {
+  async function checkAndUpdate() {
     // Do not update if map is currently moving
     if (typeof isMapMoving !== 'undefined' && isMapMoving) return;
 
@@ -1880,11 +2046,15 @@
       let currentZoom;
 
       try {
-        extent = wmeSDK.Map.getMapExtent();
-        currentZoom = wmeSDK.Map.getZoomLevel();
+        [extent, currentZoom] = await Promise.all([
+          wmeSDK.Map.getMapExtent(),
+          wmeSDK.Map.getZoomLevel(),
+        ]);
       } catch (e) {
         return;
       }
+
+      if (!extent) return;
 
       const currentBounds = {
         west: extent[0],
@@ -1897,7 +2067,7 @@
       if (!lastBounds || lastBounds.north !== currentBounds.north || lastBounds.south !== currentBounds.south || lastBounds.east !== currentBounds.east || lastBounds.west !== currentBounds.west || lastZoom !== currentZoom) {
         lastBounds = currentBounds;
         lastZoom = currentZoom;
-        rebuildSegmentLengthDisplay();
+        await rebuildSegmentLengthDisplay();
       }
     } catch (e) {}
   }
@@ -1920,6 +2090,9 @@
     } else {
       if (segmentLengthContainer) segmentLengthContainer.style.display = 'none';
       clearSegmentLengthDisplay();
+      try {
+        wmeSDK.Map.removeAllFeaturesFromLayer({ layerName: CONNECTION_HIGHLIGHT_LAYER }).catch(() => {});
+      } catch (e) {}
 
       // Stop polling
       if (updateInterval) {
@@ -1929,15 +2102,12 @@
     }
   }
 
-  function initSegmentLengthLayer() {
+  async function initSegmentLengthLayer() {
     log('Initializing segment length display layer');
 
-    // Find viewport div - prefer standard class or ID
-    // Try SDK method first if possible, though getMapViewportElement might not be exposed on all versions?
-    // Docs say getMapViewportElement() returns HTMLElement.
     let viewportDiv;
     try {
-      viewportDiv = wmeSDK.Map.getMapViewportElement();
+      viewportDiv = await wmeSDK.Map.getMapViewportElement();
     } catch (e) {
       log('SDK getMapViewportElement failed, trying fallbacks');
     }
@@ -1966,13 +2136,9 @@
     viewportDiv.appendChild(segmentLengthContainer);
     log('Container appended to map viewport');
 
-    // Variables are now defined in outer scope to allow access from handleSegmentLengthToggle
-    // lastBounds, lastZoom, updateInterval, isMapMoving, updateFrameRequest
-
     // Event handlers for map movement using SDK events
     const onMapMove = function () {
       isMapMoving = true;
-      // Use requestAnimationFrame to throttle position updates during map movement
       if (updateFrameRequest) {
         return; // Already scheduled
       }
@@ -1988,44 +2154,51 @@
 
     const onMoveEnd = function () {
       isMapMoving = false;
-      // Debounce rebuild to let SDK populate node/segment data after panning
       if (moveEndTimer) clearTimeout(moveEndTimer);
-      moveEndTimer = setTimeout(() => {
+      moveEndTimer = setTimeout(async () => {
         moveEndTimer = null;
-      // Rebuild labels after movement ends (checks if segments entered/left viewport)
       const options = getOptions();
         if ((options.showSegmentLength || options.checkGeometryIssues || options.validateNodeConnection) && segmentLengthContainer) {
         segmentLengthContainer.style.display = 'block';
-        rebuildSegmentLengthDisplay();
+          await rebuildSegmentLengthDisplay();
 
-        // Update lastBounds/Zoom to prevent redundant update from interval
-        try {
-          let extent = wmeSDK.Map.getMapExtent();
+          try {
+            const [extent, zoom] = await Promise.all([
+              wmeSDK.Map.getMapExtent(),
+              wmeSDK.Map.getZoomLevel(),
+            ]);
+            if (extent) {
           lastBounds = {
             west: extent[0],
             south: extent[1],
             east: extent[2],
             north: extent[3],
           };
-          lastZoom = wmeSDK.Map.getZoomLevel();
+            }
+            lastZoom = zoom;
         } catch (e) {}
       }
       }, 150);
     };
 
-    const onZoomChanged = function () {
+    const onZoomChanged = async function () {
       const options = getOptions();
       if ((options.showSegmentLength || options.checkGeometryIssues || options.validateNodeConnection) && segmentLengthContainer) {
-        rebuildSegmentLengthDisplay(); // Full rebuild on zoom
+        await rebuildSegmentLengthDisplay();
         try {
-          let extent = wmeSDK.Map.getMapExtent();
+          const [extent, zoom] = await Promise.all([
+            wmeSDK.Map.getMapExtent(),
+            wmeSDK.Map.getZoomLevel(),
+          ]);
+          if (extent) {
           lastBounds = {
             west: extent[0],
             south: extent[1],
             east: extent[2],
             north: extent[3],
           };
-          lastZoom = wmeSDK.Map.getZoomLevel();
+          }
+          lastZoom = zoom;
         } catch (e) {}
       }
     };
@@ -2049,22 +2222,20 @@
     // U-turn panel: Monitor node selection using native SDK event (wme-selection-changed)
     wmeSDK.Events.on({
       eventName: 'wme-selection-changed',
-      eventHandler: () => {
+      eventHandler: async () => {
         try {
-          const selection = wmeSDK.Editing.getSelection();
+          const selection = await wmeSDK.Editing.getSelection();
           
           // Check if a node is selected
           if (selection && selection.objectType === 'node' && selection.ids.length > 0) {
-            // Node is selected - create panel
             createUTurnPanel();
           } else {
-            // Nothing selected or non-node selected - remove panel
             removeUTurnPanel();
           }
           
           // Update lane chip highlight when selection changes
           if (typeof updateLaneChipHighlight === 'function') {
-            updateLaneChipHighlight();
+            await updateLaneChipHighlight();
           }
         } catch (e) {
           log(`[EZRoad] Error in selection changed handler: ${e.message}`);
@@ -2075,21 +2246,86 @@
     // Update U-turn panel when turns change
     wmeSDK.Events.on({
       eventName: 'wme-after-undo',
-      eventHandler: () => {
-        updateUTurnPanel();
-        // Refresh lane chip highlight after undo — segment lanes may have reverted
+      eventHandler: async () => {
+        await updateUTurnPanel();
         if (typeof updateLaneChipHighlight === 'function') {
-          updateLaneChipHighlight();
+          await updateLaneChipHighlight();
+        }
+      },
+    });
+
+    wmeSDK.Events.on({
+      eventName: 'wme-after-edit',
+      eventHandler: () => {
+        scheduleUturnReconcile();
+      },
+    });
+
+    // ===== AUTO-APPLY TO NEW SEGMENTS =====
+    wmeSDK.Events.trackDataModelEvents({ dataModelName: 'segments' });
+    let _autoApplyTimer = null;
+    const _autoAppliedIds = new Set();
+    wmeSDK.Events.on({
+      eventName: 'wme-data-model-objects-added',
+      eventHandler: async (e) => {
+        try {
+          if (!e || e.dataModelName !== 'segments') return;
+          const options = getOptions();
+          if (!options || !options.autoApplyToNewSegments) return;
+          if (window.suppressAutoApply || _autoApplyInProgress) return;
+
+          const newIds = [];
+          for (const id of e.objectIds || []) {
+            if (_autoAppliedIds.has(id)) continue;
+            try {
+              if (await wmeSDK.DataModel.isNew({ dataModelName: 'segments', objectId: id })) {
+                newIds.push(id);
+              }
+            } catch (err) {
+              // ignore
+            }
+          }
+          if (newIds.length === 0) return;
+
+          log(`[EZRoad] Auto-apply: new segment(s) detected: ${newIds.join(', ')}`);
+
+          // Debounce: wait for WME to materialise the segment and select it.
+          if (_autoApplyTimer) clearTimeout(_autoApplyTimer);
+          _autoApplyTimer = setTimeout(async () => {
+            _autoApplyTimer = null;
+            try {
+              const selection = await wmeSDK.Editing.getSelection();
+              if (!selection || selection.objectType !== 'segment') {
+                log('[EZRoad] Auto-apply: no segment selection after new segment was created, skipping');
+                return;
+              }
+              newIds.forEach((id) => _autoAppliedIds.add(id));
+              _autoApplyInProgress = true;
+              window.suppressAutoApply = true;
+              try {
+                await handleUpdate();
+              } finally {
+                _autoApplyInProgress = false;
+                window.suppressAutoApply = false;
+              }
+            } catch (err) {
+              _autoApplyInProgress = false;
+              window.suppressAutoApply = false;
+              log(`[EZRoad] Auto-apply error: ${err.message}`);
+            }
+          }, 350);
+        } catch (err) {
+          log(`[EZRoad] Error in auto-apply handler: ${err.message}`);
         }
       },
     });
 
     wmeSDK.Events.on({
       eventName: 'wme-after-redo-clear',
-      eventHandler: () => {
-        updateUTurnPanel();
+      eventHandler: async () => {
+        await updateUTurnPanel();
         if (typeof updateLaneChipHighlight === 'function') {
-          updateLaneChipHighlight();
+          await updateLaneChipHighlight();
         }
       },
     });
@@ -2098,14 +2334,13 @@
     // scripts, undo of lane changes) to auto-refresh the chip highlight.
     wmeSDK.Events.on({
       eventName: 'wme-data-model-objects-changed',
-      eventHandler: (data) => {
-        if (data && data.dataModelName === 'Segment' && data.objectIds && data.objectIds.length > 0) {
-          // Only refresh if the changed segments match the current selection
-          const selection = wmeSDK.Editing.getSelection();
+      eventHandler: async (data) => {
+        if (data && data.dataModelName === 'segments' && data.objectIds && data.objectIds.length > 0) {
+          const selection = await wmeSDK.Editing.getSelection();
           if (selection && selection.objectType === 'segment' && selection.ids) {
             const hasMatch = data.objectIds.some((id) => selection.ids.includes(Number(id)));
             if (hasMatch && typeof updateLaneChipHighlight === 'function') {
-              updateLaneChipHighlight();
+              await updateLaneChipHighlight();
             }
           }
         }
@@ -2114,11 +2349,11 @@
 
     // Initialize the connection highlight layer (even if not enabled yet — segments are drawn when issues found)
     try {
-      wmeSDK.Map.addLayer({
+      await wmeSDK.Map.addLayer({
         layerName: CONNECTION_HIGHLIGHT_LAYER,
         styleRules: [
           {
-            predicate: props => props.featureType === 'connectionHighlight',
+            predicate: (props) => props.featureType === 'connectionHighlight',
             style: { strokeColor: '#ff0000', strokeWidth: 25, strokeOpacity: 0.4 },
           },
         ],
@@ -2145,12 +2380,12 @@
   // warning. Keys already in use by WME or another script are handled the same way.
 
   /** Registers one shortcut with one candidate key string. Returns 'ok' | 'conflict' | 'error'. */
-  function registerShortcutWithKeys(def, keyString) {
-      if (wmeSDK.Shortcuts.isShortcutRegistered({ shortcutId: def.id })) {
-      try { wmeSDK.Shortcuts.deleteShortcut({ shortcutId: def.id }); } catch (e) { /* wasn't registered */ }
+  async function registerShortcutWithKeys(def, keyString) {
+    if (await wmeSDK.Shortcuts.isShortcutRegistered({ shortcutId: def.id })) {
+      try { await wmeSDK.Shortcuts.deleteShortcut({ shortcutId: def.id }); } catch (e) { /* wasn't registered */ }
     }
     try {
-      wmeSDK.Shortcuts.createShortcut({
+      await wmeSDK.Shortcuts.createShortcut({
         shortcutId: def.id,
         description: def.description,
         callback: def.callback,
@@ -2165,9 +2400,9 @@
   }
 
   /** The key WME currently holds for one of our shortcuts (null when keyless). */
-  function registeredKeysFor(shortcutId) {
+  async function registeredKeysFor(shortcutId) {
     try {
-      var all = wmeSDK.Shortcuts.getAllShortcuts();
+      var all = await wmeSDK.Shortcuts.getAllShortcuts();
       for (var i = 0; i < all.length; i++) {
         if (all[i].shortcutId === shortcutId) return all[i].shortcutKeys || null;
       }
@@ -2175,14 +2410,8 @@
     return null;
   }
 
-  /**
-   * True when WME really stored a key after we asked for `keyString`.
-   * The SDK reports its own spelling, so compare canonically rather than by string
-   * equality. A non-null value we cannot canonicalise still counts as bound —
-   * overwriting a working binding would be worse than a stray log line.
-   */
-  function keyWasBound(shortcutId, keyString) {
-    var held = registeredKeysFor(shortcutId);
+  async function keyWasBound(shortcutId, keyString) {
+    var held = await registeredKeysFor(shortcutId);
     if (!held) return false;
     if (!_KC) return true;
     var want = _KC.toRaw(keyString);
@@ -2191,20 +2420,9 @@
     return got === want;
   }
 
-  function initializeSDKShortcuts() {
+  async function initializeSDKShortcuts() {
     if (!wmeSDK?.Shortcuts || !_sdkShortcutDefs) return;
 
-    // Existing registrations are deliberately NOT deleted up front, and a shortcut
-    // that already holds the key we want is left completely untouched: rewriting a
-    // working registration can only disturb WME's own shortcut bookkeeping.
-    // Measured 2026-09-26: WME does NOT persist script shortcuts across a reload
-    // (isShortcutRegistered() was false for all 39 on load, "0 left as-is"), so in
-    // practice every shortcut is created fresh each session - the keep-check below
-    // is defensive only.
-    // registerShortcutWithKeys() still deletes+recreates, but only when the key
-    // actually needs to change.
-
-    // Load saved shortcut keys and register all
     var opts = getOptions();
     if (!opts.sdkShortcuts) opts.sdkShortcuts = {};
 
@@ -2214,11 +2432,6 @@
       opts.sdkShortcuts[sd.settingsKey] = _normalizeShortcut(opts.sdkShortcuts[sd.settingsKey]);
     }
 
-    // Detect duplicate combos among our own saved shortcuts. WME normally moves
-    // a key when it's reassigned (clearing the old holder), but a duplicate can
-    // still survive here (pre-fix legacy data, or an external key clash). We
-    // can't know which shortcut was assigned last, so keep the earlier one,
-    // PRESERVE the later one (never null it), register it keyless, and warn.
     var taken = {}; // combo -> settingsKey
     var conflictMsgs = [];
     for (var m = 0; m < _sdkShortcutDefs.length; m++) {
@@ -2233,8 +2446,6 @@
       }
     }
 
-    // Registration tally, reported as one line at the end rather than logging every
-    // shortcut on every page load.
     var boundCount = 0;
     var keptCount = 0;
     var unassignedCount = 0;
@@ -2245,67 +2456,51 @@
       var shortcutDef = _sdkShortcutDefs[k];
       var saved = opts.sdkShortcuts[shortcutDef.settingsKey] || {};
 
-      // Keys we preserved but could not assign last time stay unassigned.
       if (_conflictBlockedKeys.has(shortcutDef.settingsKey)) {
-        registerShortcutWithKeys(shortcutDef, null);
+        await registerShortcutWithKeys(shortcutDef, null);
         blockedCount++;
         continue;
       }
 
-      // Already registered by a previous session with the key we want? Then leave the
-      // registration completely untouched and just re-attach nothing — WME's own
-      // shortcut store stays authoritative, so its key dispatch is not disturbed.
-      if (_isAssignableKeyString(saved.combo) && wmeSDK.Shortcuts.isShortcutRegistered({ shortcutId: shortcutDef.id })) {
-        var held = registeredKeysFor(shortcutDef.id);
+      if (_isAssignableKeyString(saved.combo) && (await wmeSDK.Shortcuts.isShortcutRegistered({ shortcutId: shortcutDef.id }))) {
+        var held = await registeredKeysFor(shortcutDef.id);
         if (held && (_KC ? _KC.equals(held, saved.combo) : held === saved.combo)) {
           keptCount++;
           continue;
         }
       }
 
-      // WME does not document which spelling createShortcut() accepts, and they are
-      // NOT interchangeable: an unresolvable string silently registers a keyless
-      // shortcut, which is how a key ends up listed in WME Settings but never firing.
-      // The ordering (numeric form first for keys with a name, then the display form,
-      // then the machine form) comes from the shared library - see
-      // _shortcutKeyCandidates(). Whichever one works is confirmed by reading the key
-      // back from the SDK, not by trusting the call.
       var candidates = _shortcutKeyCandidates(saved);
 
       if (candidates.length === 0) {
-        registerShortcutWithKeys(shortcutDef, null); // never assigned a key
+        await registerShortcutWithKeys(shortcutDef, null); // never assigned a key
         unassignedCount++;
         continue;
       }
 
       var boundWith = null;
       for (var c = 0; c < candidates.length && boundWith === null; c++) {
-        var outcome = registerShortcutWithKeys(shortcutDef, candidates[c]);
+        var outcome = await registerShortcutWithKeys(shortcutDef, candidates[c]);
         if (outcome === 'conflict') {
-          // Key taken by WME or another script — preserve the saved value,
-          // register keyless, and block so the poll doesn't clobber it back.
             _conflictBlockedKeys.add(shortcutDef.settingsKey);
           conflictMsgs.push(shortcutDef.description + ' (' + saved.combo + ')');
-          registerShortcutWithKeys(shortcutDef, null);
+          await registerShortcutWithKeys(shortcutDef, null);
           break;
         }
-        if (outcome === 'ok' && keyWasBound(shortcutDef.id, candidates[c])) boundWith = candidates[c];
+        if (outcome === 'ok' && (await keyWasBound(shortcutDef.id, candidates[c]))) boundWith = candidates[c];
       }
 
       if (boundWith !== null) {
         boundCount++;
-        // WME bound something other than the saved display form, i.e. the display
-        // form was not resolvable on its own (arrow keys, PageUp/PageDown, ...).
         if (boundWith !== saved.combo) {
           log('[Shortcut] ' + shortcutDef.settingsKey + ': display form '
             + JSON.stringify(saved.combo) + ' did not bind, using ' + JSON.stringify(boundWith));
           }
         } else {
-        // Nothing bound. Register keyless so the shortcut still appears in WME's
-        // list, and leave the saved value intact so the next reload retries.
-        registerShortcutWithKeys(shortcutDef, null);
+        await registerShortcutWithKeys(shortcutDef, null);
+        var reportedHeld = await registeredKeysFor(shortcutDef.id);
         failedToBind.push(shortcutDef.settingsKey + ' (tried ' + JSON.stringify(candidates)
-          + ', SDK reports ' + JSON.stringify(registeredKeysFor(shortcutDef.id)) + ')');
+          + ', SDK reports ' + JSON.stringify(reportedHeld) + ')');
       }
     }
 
@@ -2314,7 +2509,7 @@
       + (blockedCount > 0 ? ', ' + blockedCount + ' preserved (key in use)' : '')
       + (failedToBind.length > 0 ? ', ' + failedToBind.length + ' FAILED' : ''));
     if (failedToBind.length > 0) {
-      console.warn(`$${scriptName}: shortcuts whose saved key could not be bound:\n  ` + failedToBind.join('\n  '));
+      console.warn(`${scriptName}: shortcuts whose saved key could not be bound:\n  ` + failedToBind.join('\n  '));
     }
 
     saveOptions(opts);
@@ -2329,23 +2524,12 @@
     log('SDK shortcuts initialized (' + _sdkShortcutDefs.length + ' total)');
   }
 
-  // ===== SDK Shortcut Persistence (sync SDK → localStorage on beforeunload + polling) =====
-  // WME itself moves a key when the user assigns one that's already in use (it
-  // clears the key from the previous shortcut), so the SDK state is the source
-  // of truth and we save what getAllShortcuts() reports — including the newly
-  // assigned key AND the cleared/null key. No re-registration is done here:
-  // delete+create would reorder the script's group in the Keyboard Shortcuts UI.
-  //
-  // WME SDK BUG WORKAROUND: when a key is moved, WME clears the old holder's
-  // live shortcut but getAllShortcuts() still reports its stale originalShortcut
-  // (originalShortcut is NOT cleared during conflict resolution). This makes two
-  // of our shortcuts report the same combo. We detect that duplicate and treat
-  // the member that did NOT change (saved value == SDK value) as the stale one:
-  // clear it and remember it in _conflictStaleKeys so the poll ignores the
-  // stale value on later runs instead of writing it back.
-  function checkSDKShortcutsChanged() {
-    if (!wmeSDK?.Shortcuts || !_sdkShortcutDefs) return;
-    var shortcuts = wmeSDK.Shortcuts.getAllShortcuts();
+  let _checkingShortcuts = false;
+  async function checkSDKShortcutsChanged() {
+    if (!wmeSDK?.Shortcuts || !_sdkShortcutDefs || _checkingShortcuts) return;
+    _checkingShortcuts = true;
+    try {
+      var shortcuts = await wmeSDK.Shortcuts.getAllShortcuts();
     var opts = getOptions();
     if (!opts.sdkShortcuts) opts.sdkShortcuts = {};
 
@@ -2376,17 +2560,14 @@
       var savedCombo = opts.sdkShortcuts[settingsKey]?.combo || null;
       var sdkCombo = sdkState[settingsKey].combo || null;
 
-      // Stale keys (WME SDK bug): we cleared them, but the SDK still reports the
-      // old combo. Ignore until the user actually changes them (different combo).
       if (_conflictStaleKeys.has(settingsKey)) {
         if (sdkCombo === _conflictStaleKeys.get(settingsKey)) continue;
-        _conflictStaleKeys.delete(settingsKey); // user changed it — re-evaluate
+          _conflictStaleKeys.delete(settingsKey);
       }
 
-      // Blocked keys: skip unless the user reassigned them (SDK value non-null)
       if (_conflictBlockedKeys.has(settingsKey)) {
-        if (sdkCombo === null) continue; // still blocked — preserve saved value
-        _conflictBlockedKeys.delete(settingsKey); // user reassigned — unblock
+          if (sdkCombo === null) continue;
+          _conflictBlockedKeys.delete(settingsKey);
       }
 
       if (savedCombo !== sdkCombo) {
@@ -2394,9 +2575,7 @@
       }
     }
 
-    // Pass 3: resolve stale duplicates (WME SDK bug). If exactly one member of a
-    // duplicated combo changed, it is the real holder; the other members are the
-    // stale displaced shortcuts — the UI already cleared them, so clear + suppress.
+      // Pass 3: resolve stale duplicates (pre-v2.377 WME SDK bug workaround)
     var changed = false;
     for (var combo in comboKeys) {
       var keys = comboKeys[combo];
@@ -2405,13 +2584,13 @@
       for (var k = 0; k < keys.length; k++) {
         if (changedKeys.indexOf(keys[k]) !== -1) changedMembers.push(keys[k]);
       }
-      if (changedMembers.length !== 1) continue; // no clear stale signature — leave for init
+        if (changedMembers.length !== 1) continue;
       var newHolder = changedMembers[0];
       for (var k2 = 0; k2 < keys.length; k2++) {
         var staleKey = keys[k2];
         if (staleKey === newHolder) continue;
         if (_conflictBlockedKeys.has(staleKey)) continue;
-        if (_conflictStaleKeys.has(staleKey)) continue; // already handled
+          if (_conflictStaleKeys.has(staleKey)) continue;
         opts.sdkShortcuts[staleKey] = { raw: null, combo: null, keys: null };
         _conflictStaleKeys.set(staleKey, combo);
         changed = true;
@@ -2421,8 +2600,6 @@
 
     if (!changed && changedKeys.length === 0) return;
 
-    // Debug: dump exactly what getAllShortcuts() returned (the native UI state),
-    // including stale keys, so we can see what is (and isn't) saved.
     var sdkDump = [];
     for (var z = 0; z < shortcuts.length; z++) {
       var sz = shortcuts[z];
@@ -2438,7 +2615,7 @@
     }
     log('getAllShortcuts() (native UI state): ' + sdkDump.join(', '));
 
-    // Pass 4: sync the genuinely-changed keys (stale keys are already cleared)
+      // Pass 4: sync the genuinely-changed keys
     for (var a = 0; a < shortcuts.length; a++) {
       var sc = shortcuts[a];
       var defA = null;
@@ -2450,7 +2627,7 @@
     }
       if (!defA) continue;
       if (changedKeys.indexOf(defA.settingsKey) === -1) continue;
-      if (_conflictStaleKeys.has(defA.settingsKey)) continue; // already cleared
+        if (_conflictStaleKeys.has(defA.settingsKey)) continue;
       opts.sdkShortcuts[defA.settingsKey] = _normalizeShortcut(sc.shortcutKeys);
       log('SDK → localStorage: ' + defA.settingsKey + ' = "' + sc.shortcutKeys + '" → ' + JSON.stringify(opts.sdkShortcuts[defA.settingsKey]));
     }
@@ -2463,6 +2640,9 @@
       console.warn(scriptName + ' WazeToastr.Alerts failed:', e);
       }
     log('SDK shortcut changes saved.');
+    } finally {
+      _checkingShortcuts = false;
+    }
   }
 
   // ===== New Feature: One-click Geometry Fix =====
@@ -2475,28 +2655,38 @@
       return;
     }
 
-    const allSegments = wmeSDK.DataModel.Segments.getAll();
-    let extent = wmeSDK.Map.getMapExtent();
+    if (!(await wmeSDK.Editing.isEditingAllowed())) {
+      if (WazeToastr?.Alerts) WazeToastr.Alerts.warning(`${scriptName}`, 'Editing is not currently allowed.');
+      return;
+    }
+
+    const [allSegments, extent] = await Promise.all([
+      wmeSDK.DataModel.Segments.getAll(),
+      wmeSDK.Map.getMapExtent(),
+    ]);
     if (!extent) return;
     const mapBounds = { west: extent[0], south: extent[1], east: extent[2], north: extent[3] };
 
     let fixedCount = 0;
+    let skippedPerm = 0;
     let errors = 0;
     let totalIssueCount = 0;
 
     // Filter for segments with issues in view
     const segmentsToFix = allSegments.filter((segment) => {
       if (!segment.geometry) return false;
-
-      // Skip roundabouts (segments that are part of a junction)
       if (segment.junctionId !== null) return false;
 
-      // Check for nodes too close to endpoints
       const result = checkGeometryNodePlacement(segment, options.geometryIssueThreshold);
       if (!result.hasIssue) return false;
 
-      // Initial visibility check of issues
-      const visibleIssues = result.details.filter((issue) => issue.coordinates[0] >= mapBounds.west && issue.coordinates[0] <= mapBounds.east && issue.coordinates[1] >= mapBounds.south && issue.coordinates[1] <= mapBounds.north);
+      const visibleIssues = result.details.filter(
+        (issue) =>
+          issue.coordinates[0] >= mapBounds.west &&
+          issue.coordinates[0] <= mapBounds.east &&
+          issue.coordinates[1] >= mapBounds.south &&
+          issue.coordinates[1] <= mapBounds.north
+      );
 
       if (visibleIssues.length > 0) {
         totalIssueCount += visibleIssues.length;
@@ -2515,14 +2705,19 @@
       let fixedIssueCount = 0;
       for (const segment of segmentsToFix) {
         try {
-          const result = checkGeometryNodePlacement(segment, options.geometryIssueThreshold); // Recalculate to be safe
+          if (!(await wmeSDK.DataModel.Segments.hasPermissions({ segmentId: segment.id, permission: 'EDIT_GEOMETRY' }))) {
+            skippedPerm++;
+            continue;
+          }
+
+          const result = checkGeometryNodePlacement(segment, options.geometryIssueThreshold);
           if (!result.hasIssue) continue;
 
           const idxToRemove = new Set(result.details.map((d) => d.nodeIndex));
           const oldCoords = segment.geometry.coordinates;
           const newCoords = oldCoords.filter((_, i) => !idxToRemove.has(i));
 
-          if (newCoords.length < 2) continue; // Should not happen for geometry nodes, but safety
+          if (newCoords.length < 2) continue;
 
           await wmeSDK.DataModel.Segments.updateSegment({
             segmentId: segment.id,
@@ -2539,12 +2734,17 @@
         }
       }
 
-      const msg = fixedIssueCount === fixedCount ? `Fixed ${fixedCount} segments.${errors > 0 ? ` (${errors} errors)` : ''}` : `Fixed ${fixedCount} segments with ${fixedIssueCount} geometry node issues.${errors > 0 ? ` (${errors} errors)` : ''}`;
+      const notes = [];
+      if (skippedPerm > 0) notes.push(`${skippedPerm} skipped (no permission)`);
+      if (errors > 0) notes.push(`${errors} errors`);
+      const suffix = notes.length > 0 ? ` (${notes.join(', ')})` : '';
+      const msg = fixedIssueCount === fixedCount
+        ? `Fixed ${fixedCount} segments.${suffix}`
+        : `Fixed ${fixedCount} segments with ${fixedIssueCount} geometry node issues.${suffix}`;
       if (WazeToastr?.Alerts) WazeToastr.Alerts.success(`${scriptName}`, msg);
       else alert(msg);
 
-      // Refresh display
-      rebuildSegmentLengthDisplay();
+      await rebuildSegmentLengthDisplay();
     };
 
     const confirmMsg = totalIssueCount === segmentsToFix.length ? `Found ${segmentsToFix.length} segments with geometry issues. Fix them now?` : `Found ${segmentsToFix.length} segments with ${totalIssueCount} geometry node issues. Fix them now?`;
@@ -2552,17 +2752,21 @@
     if (WazeToastr?.Alerts?.confirm) {
       WazeToastr.Alerts.confirm(`${scriptName}`, confirmMsg, performFix, null, 'Fix', 'Cancel');
     } else if (confirm(confirmMsg)) {
-      performFix();
+      await performFix();
     }
   }
 
-  function addGeometryFixButton() {
+  async function addGeometryFixButton() {
     const options = getOptions();
 
     // Check user rank - only show for L3 and above (rank >= 2 in SDK)
-    const userInfo = wmeSDK.State.getUserInfo();
+    let userInfo = null;
+    try {
+      userInfo = await wmeSDK.State.getUserInfo();
+    } catch (e) {
+      userInfo = null;
+    }
     if (!userInfo || userInfo.rank < UserRankRequiredForGeometryFix - 1) {
-      // Remove wrapper (and button inside it) if user doesn't have permission
       const existingWrapper = document.getElementById('ezroad-geometry-wrapper');
       if (existingWrapper) existingWrapper.remove();
       return;
@@ -2572,7 +2776,6 @@
     let bugBtn = document.getElementById('ezroad-fix-geometry-btn');
 
     if (bugBtn) {
-      // Update visibility on the wrapper based on option and rank
       const existingWrapper = document.getElementById('ezroad-geometry-wrapper');
       if (existingWrapper) existingWrapper.style.display = options.checkGeometryIssues ? 'flex' : 'none';
       return;
@@ -2590,7 +2793,6 @@
     bugBtn.id = 'ezroad-fix-geometry-btn';
     bugBtn.type = 'button';
 
-    // HTML content matching user request style
     bugBtn.innerHTML = `
         <i class="w-icon w-icon-bug-fill" id="ezroad-bug-icon" style="color: #33CCFF" title="Auto-fix geometry nodes near endpoints"></i>
         <wz-notification-indicator value="0" id="ezroad-geometry-error-count" class="counter" style="display: none;"></wz-notification-indicator>
@@ -2599,7 +2801,6 @@
     bugBtn.addEventListener('click', fixVisibleGeometryIssues);
 
       wrapper.appendChild(bugBtn);
-    // Insert after prefs
       prefsItem.insertAdjacentElement('afterend', wrapper);
   }
 
@@ -2649,6 +2850,8 @@
 
   const SPLIT_LAYER_NAME = 'EZRoadMod.segmentSplit';
   let splitEditingLock = null;
+  let splitEntering = false;
+  let splitViewportEl = null;
   let splitSegmentToSplit = null;
   let splitMouseDownPoint = null;
   let splitLastMouseMovePoint = null;
@@ -2657,9 +2860,6 @@
   let splitPreviewFrameRequest = null;
   let splitVisibleSegments = null; // cached per zoom/pan — rebuilt only when map extent changes
 
-  // True if the segment's bounding box overlaps the given map bounds.
-  // Unlike a per-vertex test, this also catches segments that merely cross the
-  // viewport with all their vertices (including both endpoints) outside it.
   function segmentOverlapsBounds(seg, west, south, east, north) {
     const coords = seg?.geometry?.coordinates;
     if (!coords || coords.length < 2) return false;
@@ -2671,39 +2871,53 @@
     }
   }
 
-  // Shared guard for both split paths (interactive cache + auto-split).
-  // Cheap checks first; hasPermissions is expensive so it runs last.
-  function isSplittableSegment(seg) {
+  function isSplittableSegmentSync(seg) {
     const coords = seg?.geometry?.coordinates;
     if (!coords || coords.length < 2) return false;
         if (seg.hasClosures) return false;
-        // Skip segments with null nodes — these are newly split unsaved segments whose
-        // nodes haven't been committed yet; calling splitSegment on them throws
-        // "node null does not exist" from WME's SplitSegments.getSegmentNodes.
         if (seg.fromNodeId == null || seg.toNodeId == null) return false;
-    try { return wmeSDK.DataModel.Segments.hasPermissions({ segmentId: seg.id }); } catch (ex) { return false; }
+    return true;
   }
 
-  function rebuildSplitSegmentCache() {
+  async function isSplittableSegment(seg) {
+    if (!isSplittableSegmentSync(seg)) return false;
     try {
-      const [west, south, east, north] = wmeSDK.Map.getMapExtent();
-      splitVisibleSegments = wmeSDK.DataModel.Segments.getAll().filter(
-        seg => isSplittableSegment(seg) && segmentOverlapsBounds(seg, west, south, east, north)
-      );
-    } catch (ex) { splitVisibleSegments = []; }
+      return await wmeSDK.DataModel.Segments.hasPermissions({ segmentId: seg.id });
+    } catch (ex) {
+      return false;
+    }
   }
 
-  // Stored as named arrow functions so addEventListener / removeEventListener work correctly
+  async function rebuildSplitSegmentCache() {
+    try {
+      const [[west, south, east, north], allSegs] = await Promise.all([
+        wmeSDK.Map.getMapExtent(),
+        wmeSDK.DataModel.Segments.getAll(),
+      ]);
+      const candidates = allSegs.filter(
+        (seg) => isSplittableSegmentSync(seg) && segmentOverlapsBounds(seg, west, south, east, north)
+      );
+      const permFlags = await Promise.all(
+        candidates.map((seg) =>
+          wmeSDK.DataModel.Segments.hasPermissions({ segmentId: seg.id }).catch(() => false)
+        )
+      );
+      splitVisibleSegments = candidates.filter((_, idx) => permFlags[idx]);
+    } catch (ex) {
+      splitVisibleSegments = [];
+    }
+  }
+
   const splitKeyDown = (e) => { if (e.key === 'Escape') exitSplitMode(); };
 
-  const splitOnMouseMove = (e) => {
+  const splitOnMouseMove = async (e) => {
     try {
-      const vp = wmeSDK.Map.getMapViewportElement();
+      const vp = splitViewportEl || (await wmeSDK.Map.getMapViewportElement());
+      if (!vp || !splitEditingLock) return;
       const rect = vp.getBoundingClientRect();
-      const lonLat = wmeSDK.Map.getLonLatFromMapPixel({ x: e.clientX - rect.left, y: e.clientY - rect.top });
-      if (!lonLat) return;
+      const lonLat = await wmeSDK.Map.getLonLatFromMapPixel({ x: e.clientX - rect.left, y: e.clientY - rect.top });
+      if (!lonLat || !splitEditingLock) return;
       splitLastMouseMovePoint = lonLat;
-      // Throttle to one preview draw per animation frame to eliminate lag
       if (splitPreviewFrameRequest) return;
       splitPreviewFrameRequest = requestAnimationFrame(() => {
         splitPreviewFrameRequest = null;
@@ -2712,52 +2926,52 @@
     } catch (ex) {}
   };
 
-  const splitOnMouseDown = (e) => {
+  const splitOnMouseDown = async (e) => {
     try {
-      const vp = wmeSDK.Map.getMapViewportElement();
+      const vp = splitViewportEl || (await wmeSDK.Map.getMapViewportElement());
+      if (!vp || !splitEditingLock) return;
       const rect = vp.getBoundingClientRect();
       const x = e.clientX - rect.left;
       const y = e.clientY - rect.top;
-      const lonLat = wmeSDK.Map.getLonLatFromMapPixel({ x, y });
+      const lonLat = await wmeSDK.Map.getLonLatFromMapPixel({ x, y });
       if (!lonLat) return;
       splitMouseDownPoint = { lon: lonLat.lon, lat: lonLat.lat, x, y };
     } catch (ex) {}
   };
 
-  const splitOnMouseUp = (e) => {
+  const splitOnMouseUp = async (e) => {
     if (!splitSegmentToSplit || !splitMouseDownPoint) return;
     try {
-      const vp = wmeSDK.Map.getMapViewportElement();
+      const vp = splitViewportEl || (await wmeSDK.Map.getMapViewportElement());
+      if (!vp) return;
       const rect = vp.getBoundingClientRect();
       const x = e.clientX - rect.left;
       const y = e.clientY - rect.top;
-      // Ignore drags — only act on clean clicks (movement < 5px)
       if (Math.abs(splitMouseDownPoint.x - x) + Math.abs(splitMouseDownPoint.y - y) > 5) return;
       const segToSplit = splitSegmentToSplit;
       const clickPoint = splitMouseDownPoint;
-      exitSplitMode();
-      performSplit(segToSplit, clickPoint);
+      await exitSplitMode();
+      await performSplit(segToSplit, clickPoint);
     } catch (ex) {}
   };
 
-  const splitOnZoomChanged = () => {
-    rebuildSplitSegmentCache();
-    try { wmeSDK.Map.removeAllFeaturesFromLayer({ layerName: SPLIT_LAYER_NAME }); } catch (ex) {}
-    if (splitLastMouseMovePoint) drawSplitPreview(splitLastMouseMovePoint);
+  const splitOnZoomChanged = async () => {
+    await rebuildSplitSegmentCache();
+    try { await wmeSDK.Map.removeAllFeaturesFromLayer({ layerName: SPLIT_LAYER_NAME }); } catch (ex) {}
+    if (splitLastMouseMovePoint && splitEditingLock) await drawSplitPreview(splitLastMouseMovePoint);
   };
 
-  const splitOnMoveEnd = () => {
-    rebuildSplitSegmentCache();
+  const splitOnMoveEnd = async () => {
+    await rebuildSplitSegmentCache();
   };
 
-  function drawSplitPreview(lonLat) {
-    if (!lonLat) return;
+  async function drawSplitPreview(lonLat) {
+    if (!lonLat || !splitEditingLock) return;
     const mousePoint = turf.point([lonLat.lon, lonLat.lat]);
     let closest = { segment: null, details: null };
     let shortest = Infinity;
-    // Use the pre-built cache — no getAll() or hasPermissions() on every frame
     const segments = splitVisibleSegments || [];
-    segments.forEach(seg => {
+    segments.forEach((seg) => {
       try {
         const details = turf.nearestPointOnLine(seg.geometry, mousePoint, { units: 'meters' });
         if (details.properties.dist < shortest) {
@@ -2766,12 +2980,12 @@
         }
       } catch (ex) {}
     });
-    try { wmeSDK.Map.removeAllFeaturesFromLayer({ layerName: SPLIT_LAYER_NAME }); } catch (ex) {}
-    if (!closest.segment) return;
+    try { await wmeSDK.Map.removeAllFeaturesFromLayer({ layerName: SPLIT_LAYER_NAME }); } catch (ex) {}
+    if (!closest.segment || !splitEditingLock) return;
     splitSegmentToSplit = closest.segment;
     const pointOnLine = closest.details;
     try {
-      wmeSDK.Map.addFeaturesToLayer({
+      await wmeSDK.Map.addFeaturesToLayer({
         layerName: SPLIT_LAYER_NAME,
         features: [
           {
@@ -2791,26 +3005,33 @@
     } catch (ex) {}
   }
 
-  function enterSplitMode() {
-    if (splitEditingLock) return;
-    wmeSDK.Editing.clearSelection();
-    splitEditingLock = wmeSDK.Editing.lockEditing();
+  async function enterSplitMode() {
+    if (splitEditingLock || splitEntering) return;
+    splitEntering = true;
     try {
-      wmeSDK.Map.addLayer({
+      if (!(await wmeSDK.Editing.isEditingAllowed())) {
+        if (WazeToastr?.Alerts) WazeToastr.Alerts.warning(scriptName, 'Editing is not currently allowed.', false, false, 3000);
+        return;
+      }
+      await wmeSDK.Editing.clearSelection();
+      splitEditingLock = await wmeSDK.Editing.lockEditing();
+    try {
+        await wmeSDK.Map.addLayer({
         layerName: SPLIT_LAYER_NAME,
         styleRules: [
           {
-            predicate: props => props.featureType === 'splitPoint',
+              predicate: (props) => props.featureType === 'splitPoint',
             style: { pointRadius: 6, fillColor: 'white', fillOpacity: 1, strokeColor: '#00ece3', strokeWidth: 3 },
           },
           {
-            predicate: props => props.featureType === 'splitLine',
+              predicate: (props) => props.featureType === 'splitLine',
             style: { strokeColor: 'white', strokeDashstyle: '7 5', strokeWidth: 2 },
           },
         ],
       });
     } catch (ex) { log('[Split] addLayer error: ' + ex); }
-    const vp = wmeSDK.Map.getMapViewportElement();
+      const vp = await wmeSDK.Map.getMapViewportElement();
+      splitViewportEl = vp;
     vp.style.cursor = 'crosshair';
     vp.addEventListener('mousemove', splitOnMouseMove);
     vp.addEventListener('mousedown', splitOnMouseDown);
@@ -2818,30 +3039,39 @@
     splitUnsubZoom = wmeSDK.Events.on({ eventName: 'wme-map-zoom-changed', eventHandler: splitOnZoomChanged });
     splitUnsubMoveEnd = wmeSDK.Events.on({ eventName: 'wme-map-move-end', eventHandler: splitOnMoveEnd });
     document.body.addEventListener('keydown', splitKeyDown);
-    rebuildSplitSegmentCache();
+      await rebuildSplitSegmentCache();
     if (WazeToastr?.Alerts) {
       WazeToastr.Alerts.info(scriptName, 'Split Mode: hover over a segment to preview, click to split. Press <b>Esc</b> to cancel.', false, false, 4000);
+      }
+    } finally {
+      splitEntering = false;
     }
   }
 
-  function exitSplitMode() {
+  async function exitSplitMode() {
     if (!splitEditingLock) return;
+    const lockToRelease = splitEditingLock;
+    splitEditingLock = null;
     try {
-      const vp = wmeSDK.Map.getMapViewportElement();
+      const vp = splitViewportEl || (await wmeSDK.Map.getMapViewportElement());
+      if (vp) {
       vp.style.cursor = '';
       vp.removeEventListener('mousemove', splitOnMouseMove);
       vp.removeEventListener('mousedown', splitOnMouseDown);
       vp.removeEventListener('mouseup', splitOnMouseUp);
+      }
     } catch (ex) {}
+    splitViewportEl = null;
     if (splitUnsubZoom) { splitUnsubZoom(); splitUnsubZoom = null; }
     if (splitUnsubMoveEnd) { splitUnsubMoveEnd(); splitUnsubMoveEnd = null; }
     if (splitPreviewFrameRequest) { cancelAnimationFrame(splitPreviewFrameRequest); splitPreviewFrameRequest = null; }
     document.body.removeEventListener('keydown', splitKeyDown);
-    wmeSDK.Editing.releaseEditingLock({ lockId: splitEditingLock });
-    splitEditingLock = null;
     try {
-      wmeSDK.Map.removeAllFeaturesFromLayer({ layerName: SPLIT_LAYER_NAME });
-      wmeSDK.Map.removeLayer({ layerName: SPLIT_LAYER_NAME });
+      await wmeSDK.Editing.releaseEditingLock({ lockId: lockToRelease });
+    } catch (ex) {}
+    try {
+      await wmeSDK.Map.removeAllFeaturesFromLayer({ layerName: SPLIT_LAYER_NAME });
+      await wmeSDK.Map.removeLayer({ layerName: SPLIT_LAYER_NAME });
     } catch (ex) {}
     splitSegmentToSplit = null;
     splitMouseDownPoint = null;
@@ -2849,12 +3079,12 @@
     splitVisibleSegments = null;
   }
 
-  function performSplit(segment, mapPoint) {
+  async function performSplit(segment, mapPoint) {
     if (!segment) return;
     try {
       const mousePoint = turf.point([mapPoint.lon, mapPoint.lat]);
       const splitPoint = turf.nearestPointOnLine(segment.geometry, mousePoint, { units: 'meters' }).geometry;
-      wmeSDK.DataModel.Segments.splitSegment({ segmentId: segment.id, splitPoint });
+      await wmeSDK.DataModel.Segments.splitSegment({ segmentId: segment.id, splitPoint });
       if (WazeToastr?.Alerts) WazeToastr.Alerts.success(scriptName, 'Segment split!', false, false, 2000);
     } catch (ex) {
       console.error(`[${scriptName}] Split failed:`, ex);
@@ -2862,20 +3092,21 @@
     }
   }
 
-  function toggleSplitMode() {
+  async function toggleSplitMode() {
     if (splitEditingLock) {
-      exitSplitMode();
+      await exitSplitMode();
       return;
     }
-    const sel = wmeSDK.Editing.getSelection();
+    const sel = await wmeSDK.Editing.getSelection();
     if (sel?.objectType === 'segment' && sel.ids.length > 0) {
-      // Segments selected — auto-split each at its midpoint / middle geometry node
+      if (!(await wmeSDK.Editing.isEditingAllowed())) {
+        if (WazeToastr?.Alerts) WazeToastr.Alerts.warning(scriptName, 'Editing is not currently allowed.', false, false, 3000);
+        return;
+      }
       let cutCount = 0;
-      sel.ids.forEach(segId => {
-        const seg = wmeSDK.DataModel.Segments.getById({ segmentId: segId });
-        // Skip roundabouts (junctionId) and anything not splittable (closures,
-        // null nodes on newly split unsaved segments, or no edit permission).
-        if (!seg || seg.junctionId || !isSplittableSegment(seg)) return;
+      for (const segId of sel.ids) {
+        const seg = await wmeSDK.DataModel.Segments.getById({ segmentId: segId });
+        if (!seg || seg.junctionId || !(await isSplittableSegment(seg))) continue;
         const geo = seg.geometry;
         let splitCoord;
         if (geo.coordinates.length === 2) {
@@ -2887,49 +3118,50 @@
           splitCoord = geo.coordinates[Math.ceil(geo.coordinates.length / 2 - 1)];
         }
         try {
-          const result = wmeSDK.DataModel.Segments.splitSegment({
+          const result = await wmeSDK.DataModel.Segments.splitSegment({
             segmentId: seg.id,
             splitPoint: turf.point(splitCoord).geometry,
           });
           if (result) cutCount++;
         } catch (ex) { console.error(`[${scriptName}] Auto-split failed for ${seg.id}:`, ex); }
-      });
+      }
       if (cutCount > 0) {
         if (WazeToastr?.Alerts) WazeToastr.Alerts.success(scriptName, `${cutCount} segment${cutCount === 1 ? '' : 's'} split`, false, false, 2500);
       } else {
         if (WazeToastr?.Alerts) WazeToastr.Alerts.warning(scriptName, 'Selected segment(s) could not be split', false, false, 3000);
       }
     } else {
-      // Nothing selected — enter interactive split mode
-      enterSplitMode();
+      await enterSplitMode();
     }
   }
 
   // ===== End Segment Splitter Feature =====
   
   // ===== Lane Count Update Buttons =====
-  /**
-   * Updates the number of lanes (road width) for all given segment IDs.
-   * Sets both fromLanesInfo and toLanesInfo to the specified count.
-   */
-  function handleLaneCountUpdate(segmentIds, laneCount) {
+  async function handleLaneCountUpdate(segmentIds, laneCount) {
     if (!segmentIds || segmentIds.length === 0) {
       log('[LaneCount] No segments to update');
+      return;
+    }
+
+    if (!(await wmeSDK.Editing.isEditingAllowed())) {
+      if (WazeToastr?.Alerts) {
+        WazeToastr.Alerts.warning(`${scriptName}`, 'Editing is not currently allowed.', false, false, 2500);
+      }
       return;
     }
     
     let successCount = 0;
     const totalCount = segmentIds.length;
     
-    segmentIds.forEach((id) => {
+    for (const id of segmentIds) {
       try {
-        const seg = wmeSDK.DataModel.Segments.getById({ segmentId: id });
+        const seg = await wmeSDK.DataModel.Segments.getById({ segmentId: id });
         if (!seg) {
           log(`[LaneCount] Segment ${id} not found`);
-          return;
+          continue;
         }
-        // Pass null to clear both directions when laneCount is 0
-        wmeSDK.DataModel.Segments.updateSegment({
+        await wmeSDK.DataModel.Segments.updateSegment({
           segmentId: id,
           fromLanesInfo: laneCount > 0 ? { numberOfLanes: laneCount, laneWidth: null } : null,
           toLanesInfo: laneCount > 0 ? { numberOfLanes: laneCount, laneWidth: null } : null,
@@ -2939,7 +3171,7 @@
       } catch (e) {
         log(`[LaneCount] Error updating segment ${id}: ${e.message}`);
       }
-    });
+    }
     
     if (WazeToastr?.Alerts) {
       if (successCount === totalCount) {
@@ -2952,41 +3184,34 @@
     }
   }
 
-  /**
-   * Creates or refreshes the lane count button row in the segment edit panel.
-   * Inserted between the HOV chip container and the routing road type control.
-   */
   function addLaneCountButtons() {
     const options = getOptions();
     if (!options.updateLanes) {
-      // Remove existing lane buttons container if present
       const existing = document.getElementById('ezroad-lane-buttons');
       if (existing) existing.remove();
       return;
     }
     
-    // Avoid duplicates
     if (document.getElementById('ezroad-lane-buttons')) return;
     
     const editGeneral = document.querySelector('#segment-edit-general');
     if (!editGeneral) return;
     
-    //const routingControl = editGeneral.querySelector('.routing-road-type-control');
-    const routingControl = editGeneral.querySelector('.controls.roadDetailsFlags--h4KVD');
+    const routingControl =
+      editGeneral.querySelector('.controls.roadDetailsFlags--h4KVD') ||
+      editGeneral.querySelector('.controls[class*="roadDetailsFlags"]') ||
+      editGeneral.querySelector('.routing-road-type-control');
     if (!routingControl) return;
     
-    // Create container
     const container = document.createElement('div');
     container.id = 'ezroad-lane-buttons';
     container.className = 'ezroad-lane-buttons-container';
     
-    // Label
     const label = document.createElement('span');
     label.className = 'ezroad-lane-label';
     label.textContent = 'Lanes:';
     container.appendChild(label);
     
-    // Add 'Multiple' chip for mixed selection (similar to WME lock level selector)
     const mixedChip = document.createElement('wz-checkable-chip');
     mixedChip.className = 'ezroad-lane-chip';
     mixedChip.textContent = 'Multiple';
@@ -2994,10 +3219,9 @@
     mixedChip.setAttribute('value', 'MIXED');
     mixedChip.setAttribute('read-only', '');
     mixedChip.setAttribute('title', 'No of Lane Road width');
-    mixedChip.style.display = 'none'; // hidden until mixed selection detected
+    mixedChip.style.display = 'none';
     container.appendChild(mixedChip);
     
-    // Create chips 0-8 matching WME's lock rank chip style
     for (let i = 0; i <= 8; i++) {
       const chip = document.createElement('wz-checkable-chip');
       chip.className = 'ezroad-lane-chip';
@@ -3006,26 +3230,22 @@
       chip.setAttribute('value', String(i));
       chip.setAttribute('title', 'No of Lane Road width');
       
-      chip.addEventListener('click', () => {
-        const selection = wmeSDK.Editing.getSelection();
+      chip.addEventListener('click', async () => {
+        const selection = await wmeSDK.Editing.getSelection();
         if (!selection || selection.objectType !== 'segment' || !selection.ids || selection.ids.length === 0) {
           if (WazeToastr?.Alerts) {
             WazeToastr.Alerts.warning(`${scriptName}`, 'No segments selected.', false, false, 2000);
           }
           return;
         }
-        handleLaneCountUpdate(selection.ids, i);
+        await handleLaneCountUpdate(selection.ids, i);
         
-        // Programmatic reselect (clearSelection → setSelection) triggers the
-        // wme-selection-changed event, which calls updateLaneChipHighlight()
-        // automatically — same as manually deselecting and reselecting.
-        // A small delay ensures the SDK has processed the updateSegment call.
-        setTimeout(() => {
+        setTimeout(async () => {
           try {
-            const currentSelection = wmeSDK.Editing.getSelection();
+            const currentSelection = await wmeSDK.Editing.getSelection();
             if (currentSelection && currentSelection.objectType === 'segment') {
-              wmeSDK.Editing.clearSelection();
-              wmeSDK.Editing.setSelection({ selection: currentSelection });
+              await wmeSDK.Editing.clearSelection();
+              await wmeSDK.Editing.setSelection({ selection: currentSelection });
             }
           } catch (e) {
             log(`[LaneCount] Reselect error: ${e.message}`);
@@ -3036,28 +3256,22 @@
       container.appendChild(chip);
     }
     
-    // Insert after routing road type control
     routingControl.parentNode.insertBefore(container, routingControl.nextSibling);
     
-    // Highlight the chip matching the currently selected segment's lane width
     updateLaneChipHighlight();
     
     log('[LaneCount] Lane count buttons added to edit panel');
   }
 
-  /**
-   * Updates the chip highlight to reflect the currently selected segment's lane width.
-   */
-  function updateLaneChipHighlight() {
+  async function updateLaneChipHighlight() {
     const container = document.getElementById('ezroad-lane-buttons');
     if (!container) return;
     
-    const selection = wmeSDK.Editing.getSelection();
+    const selection = await wmeSDK.Editing.getSelection();
     if (!selection || selection.objectType !== 'segment' || !selection.ids || selection.ids.length === 0) {
       return;
     }
     
-    // Determine the lane count for each selected segment and check if they differ
     function getLaneCount(seg) {
       if (seg.fromLanesInfo && seg.fromLanesInfo.numberOfLanes !== null && seg.fromLanesInfo.numberOfLanes !== undefined) {
         return seg.fromLanesInfo.numberOfLanes;
@@ -3065,16 +3279,15 @@
       if (seg.toLanesInfo && seg.toLanesInfo.numberOfLanes !== null && seg.toLanesInfo.numberOfLanes !== undefined) {
         return seg.toLanesInfo.numberOfLanes;
       }
-      return 0; // null/undefined treated as 0
+      return 0;
     }
     
-    // Check if multiple segments have different lane counts
     let uniqueCounts = new Set();
     let targetLaneCount = null;
     let isMixed = false;
     
     for (let id of selection.ids) {
-      const seg = wmeSDK.DataModel.Segments.getById({ segmentId: id });
+      const seg = await wmeSDK.DataModel.Segments.getById({ segmentId: id });
       if (!seg) continue;
       const count = getLaneCount(seg);
       uniqueCounts.add(count);
@@ -3085,10 +3298,8 @@
       isMixed = true;
     }
     
-    // Clear all highlights first
     container.querySelectorAll('wz-checkable-chip.ezroad-lane-chip').forEach((c) => c.removeAttribute('checked'));
     
-    // Show/hide the 'Multiple' chip based on mixed detection
     const mixedChip = container.querySelector('wz-checkable-chip.ezroad-lane-chip[value="MIXED"]');
     
     if (isMixed) {
@@ -3099,7 +3310,6 @@
     } else {
       if (mixedChip) mixedChip.style.display = 'none';
       
-      // Highlight the specific number chips 0-8 
       if (targetLaneCount !== null && targetLaneCount >= 0 && targetLaneCount <= 8) {
         const targetChip = container.querySelector(`wz-checkable-chip.ezroad-lane-chip[value="${targetLaneCount}"]`);
         if (targetChip) targetChip.setAttribute('checked', '');
@@ -3108,98 +3318,107 @@
   }
   // ===== End Lane Count Update Buttons =====
 
-  const delayedUpdate = (updateFn, delay) => {
+  // Runs one update phase and resolves when it is done.
+  //
+  // HISTORY: this used to be `delayedUpdate(fn, delay)` with 100/200/450ms timers,
+  // kept from a pre-SDK era where the data model needed time to settle between
+  // writes. The current WME SDK (verified against beta v2.373, 2026-09-30) applies
+  // Segments.updateSegment synchronously, so those arbitrary delays are no longer
+  // required: the phases below are simply awaited in order, which is what the
+  // timers were really buying us - a deterministic sequence, not a specific delay.
+  //
+  // A 0ms timeout (not a direct call) is still used so each phase runs on its own
+  // macrotask and the ordering is explicit even if a phase throws.
+  const runPhase = (updateFn) => {
     return new Promise((resolve) => {
-      setTimeout(() => {
-        updateFn();
+      setTimeout(async () => {
+        try {
+          await updateFn();
+        } catch (e) {
+          console.error(`[${scriptName}] Update phase failed:`, e);
+        }
         resolve();
-      }, delay);
+      }, 0);
     });
   };
 
-  function getHighestSegLock(segID) {
-    const segObj = wmeSDK.DataModel.Segments.getById({ segmentId: segID });
+  // Waits `ms` for WME to materialise state that the SDK does not report yet
+  // (e.g. a brand-new segment created by addSegment). Only for genuine async gaps,
+  // NOT for sequencing - use runPhase()/await for that.
+  const settle = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+  async function getHighestSegLock(segID) {
+    const allSegs = await wmeSDK.DataModel.Segments.getAll();
+    const segById = new Map();
+    const segsByNode = new Map();
+
+    for (const s of allSegs) {
+      segById.set(s.id, s);
+      if (s.fromNodeId != null) {
+        if (!segsByNode.has(s.fromNodeId)) segsByNode.set(s.fromNodeId, []);
+        segsByNode.get(s.fromNodeId).push(s);
+      }
+      if (s.toNodeId != null) {
+        if (!segsByNode.has(s.toNodeId)) segsByNode.set(s.toNodeId, []);
+        segsByNode.get(s.toNodeId).push(s);
+      }
+    }
+
+    const segObj = segById.get(segID) || (await wmeSDK.DataModel.Segments.getById({ segmentId: segID }));
     if (!segObj) {
       console.warn(`[${scriptName}] Segment object with ID ${segID} not found in DataModel.Segments.`);
-      return 1; // Default lock level if segment not found
+      return 0; // Default 0-based lock rank (L1) if segment not found
     }
     const segType = segObj.roadType;
-    const checkedSegs = [];
+    const checkedSegs = new Set();
     let forwardLock = null;
     let reverseLock = null;
 
     function processForNode(forwardID) {
-      checkedSegs.push(forwardID);
-      const seg = wmeSDK.DataModel.Segments.getById({ segmentId: forwardID });
-      if (!seg) return forwardLock;
-      const forNodeId = seg.toNodeId;
-      if (!forNodeId) return forwardLock;
+      checkedSegs.add(forwardID);
+      const seg = segById.get(forwardID);
+      if (!seg || !seg.toNodeId) return forwardLock ?? 0;
 
-      // Get all segments connected to this node
-      const allSegs = wmeSDK.DataModel.Segments.getAll();
-      const forNodeSegs = allSegs.filter((s) => s.fromNodeId === forNodeId || s.toNodeId === forNodeId).map((s) => s.id);
-
-      // Remove the current segment from the list
-      const filteredSegs = forNodeSegs.filter((id) => id !== forwardID);
-
-      for (let i = 0; i < filteredSegs.length; i++) {
-        const conSegObj = wmeSDK.DataModel.Segments.getById({
-          segmentId: filteredSegs[i],
-        });
-        if (!conSegObj) continue;
+      const nodeSegs = segsByNode.get(seg.toNodeId) || [];
+      for (const conSegObj of nodeSegs) {
+        if (!conSegObj || conSegObj.id === forwardID) continue;
         if (conSegObj.roadType !== segType) {
           forwardLock = Math.max(conSegObj.lockRank ?? 0, forwardLock ?? 0);
-        } else {
-          if (!checkedSegs.includes(conSegObj.id)) {
+        } else if (!checkedSegs.has(conSegObj.id)) {
             const tempRank = processForNode(conSegObj.id);
             forwardLock = Math.max(tempRank ?? 0, forwardLock ?? 0);
-          }
         }
       }
       return forwardLock ?? 0;
     }
 
     function processRevNode(reverseID) {
-      checkedSegs.push(reverseID);
-      const seg = wmeSDK.DataModel.Segments.getById({ segmentId: reverseID });
-      if (!seg) return reverseLock;
-      const revNodeId = seg.fromNodeId;
-      if (!revNodeId) return reverseLock;
+      checkedSegs.add(reverseID);
+      const seg = segById.get(reverseID);
+      if (!seg || !seg.fromNodeId) return reverseLock ?? 0;
 
-      // Get all segments connected to this node
-      const allSegs = wmeSDK.DataModel.Segments.getAll();
-      const revNodeSegs = allSegs.filter((s) => s.fromNodeId === revNodeId || s.toNodeId === revNodeId).map((s) => s.id);
-
-      // Remove the current segment from the list
-      const filteredSegs = revNodeSegs.filter((id) => id !== reverseID);
-
-      for (let i = 0; i < filteredSegs.length; i++) {
-        const conSegObj = wmeSDK.DataModel.Segments.getById({
-          segmentId: filteredSegs[i],
-        });
-        if (!conSegObj) continue;
+      const nodeSegs = segsByNode.get(seg.fromNodeId) || [];
+      for (const conSegObj of nodeSegs) {
+        if (!conSegObj || conSegObj.id === reverseID) continue;
         if (conSegObj.roadType !== segType) {
           reverseLock = Math.max(conSegObj.lockRank ?? 0, reverseLock ?? 0);
-        } else {
-          if (!checkedSegs.includes(conSegObj.id)) {
+        } else if (!checkedSegs.has(conSegObj.id)) {
             const tempRank = processRevNode(conSegObj.id);
             reverseLock = Math.max(tempRank ?? 0, reverseLock ?? 0);
-          }
         }
       }
       return reverseLock ?? 0;
     }
 
-    let calculatedLock = Math.max(processForNode(segID), processRevNode(segID));
-    return Math.min(calculatedLock, 6); // Limit to L6
+    const calculatedLock = Math.max(processForNode(segID), processRevNode(segID));
+    return Math.min(calculatedLock, 5); // Limit to L6 (0-based UserRank 5)
   }
 
-  function pushCityNameAlert(cityId, alertMessageParts) {
+  async function pushCityNameAlert(cityId, alertMessageParts) {
     let cityName = '';
     if (cityId) {
       try {
-      const city = wmeSDK.DataModel.Cities.getById({ cityId });
-        // Ensure city is fully loaded before accessing name
+        const city = await wmeSDK.DataModel.Cities.getById({ cityId });
         cityName = city && city.name !== undefined ? city.name : '';
       } catch (e) {
         log(`[${scriptName}] Error getting city name for cityId ${cityId}: ${e}`);
@@ -3210,56 +3429,51 @@
   }
 
   // Helper: Returns true if the roadType is non-drivable (Footpath, Pedestrianised Area, Stairway, Ferry, Railway, Runway)
-  // Uses the WME SDK's isRoadTypeDrivable method which is more reliable and future-proof
+  // Uses the pre-populated SDK isRoadTypeDrivable map so checks remain synchronous in async mode.
   function isNonDrivableType(roadType) {
-    try {
-      return !wmeSDK.DataModel.Segments.isRoadTypeDrivable({ roadType });
-    } catch (e) {
-      // Fallback: hardcoded list if SDK method fails (e.g., during early init)
-    return [5, 10, 16, 15, 18, 19].includes(roadType);
+    if (drivableByRoadType.has(roadType)) {
+      return !drivableByRoadType.get(roadType);
     }
+    return [5, 10, 16, 15, 18, 19].includes(roadType);
   }
 
   // Helper: Enable all turns at both nodes of a segment for routable road types
-  function enableAllTurnsForSegment(segmentId) {
+  async function enableAllTurnsForSegment(segmentId) {
     try {
-      const seg = wmeSDK.DataModel.Segments.getById({ segmentId });
-      if (!seg || isNonDrivableType(seg.roadType)) {
+      const seg = await wmeSDK.DataModel.Segments.getById({ segmentId });
+      if (!seg || seg.isDrivable === false || isNonDrivableType(seg.roadType)) {
         log(`[${scriptName}] Skipping turn enablement for non-routable segment ${segmentId}`);
         return;
       }
 
-      const nodes = [seg.fromNodeId, seg.toNodeId].filter(nodeId => nodeId !== null);
+      const nodes = [seg.fromNodeId, seg.toNodeId].filter((nodeId) => nodeId !== null);
       
-      nodes.forEach(nodeId => {
+      for (const nodeId of nodes) {
         try {
-          // Check if we can edit turns at this node
-          if (!wmeSDK.DataModel.Turns.canEditTurnsThroughNode({ nodeId })) {
+          if (!(await wmeSDK.DataModel.Turns.canEditTurnsThroughNode({ nodeId }))) {
             log(`[${scriptName}] Cannot edit turns at node ${nodeId}`);
-            return;
+            continue;
           }
 
-          // Get all turns through the node
-          const turns = wmeSDK.DataModel.Turns.getTurnsThroughNode({ nodeId });
+          const turns = await wmeSDK.DataModel.Turns.getTurnsThroughNode({ nodeId });
           
-          // Enable all turns that aren't already allowed
-          turns.forEach(turn => {
+          for (const turn of turns) {
             try {
               if (!turn.isAllowed) {
-                wmeSDK.DataModel.Turns.updateTurn({ 
+                await wmeSDK.DataModel.Turns.updateTurn({
                   turnId: turn.id, 
-                  isAllowed: true 
+                  isAllowed: true,
                 });
                 log(`[${scriptName}] Enabled turn ${turn.id} at node ${nodeId}`);
               }
             } catch (turnError) {
               log(`[${scriptName}] Could not enable turn ${turn.id}: ${turnError.message}`);
             }
-          });
+          }
         } catch (nodeError) {
           log(`[${scriptName}] Error processing turns at node ${nodeId}: ${nodeError.message}`);
         }
-      });
+      }
       
       log(`[${scriptName}] Completed turn enablement for segment ${segmentId}`);
     } catch (error) {
@@ -3268,8 +3482,8 @@
   }
 
   // Helper: If switching between pedestrian and non-pedestrian types, delete and recreate the segment
-  function recreateSegmentIfNeeded(segmentId, targetRoadType, copyConnectedNameData) {
-    const seg = wmeSDK.DataModel.Segments.getById({ segmentId });
+  async function recreateSegmentIfNeeded(segmentId, targetRoadType, copyConnectedNameData) {
+    const seg = await wmeSDK.DataModel.Segments.getById({ segmentId });
     if (!seg) {
       log(`[${scriptName}] Segment ${segmentId} not found`);
       return segmentId;
@@ -3279,24 +3493,20 @@
     const targetIsPed = isNonDrivableType(targetRoadType);
 
     if (currentIsPed !== targetIsPed) {
-      // Show confirmation dialog before swapping
       let swapMsg = currentIsPed
         ? 'You are about to convert a Pedestrian type segment (Footpath, Pedestrianised Area, or Stairway) to a regular street type. This will delete and recreate the segment. Continue?'
         : 'You are about to convert a regular street segment to a Pedestrian type (Footpath, Pedestrianised Area, or Stairway). This will delete and recreate the segment. Continue?';
       
-      // Define the recreation logic as a function to avoid duplication
-      const performRecreation = () => {
+      const performRecreation = async () => {
       try {
-        // Save geometry and address
         const geometry = seg.geometry;
         const oldPrimaryStreetId = seg.primaryStreetId;
         const oldAltStreetIds = Array.isArray(seg.alternateStreetIds) ? seg.alternateStreetIds : [];
         
         log(`[${scriptName}] Deleting segment ${segmentId} for road type conversion`);
         
-        // Delete old segment
         try {
-          wmeSDK.DataModel.Segments.deleteSegment({ segmentId });
+            await wmeSDK.DataModel.Segments.deleteSegment({ segmentId });
         } catch (ex) {
           const errorMsg = 'Segment could not be deleted. Please check for restrictions or junctions.';
           log(`[${scriptName}] Delete failed: ${ex.message}`);
@@ -3308,9 +3518,8 @@
           return null;
         }
 
-        // Create new segment
         log(`[${scriptName}] Creating new segment with road type ${targetRoadType}`);
-        const newSegmentId = wmeSDK.DataModel.Segments.addSegment({ geometry, roadType: targetRoadType });
+          const newSegmentId = await wmeSDK.DataModel.Segments.addSegment({ geometry, roadType: targetRoadType });
         
         if (!newSegmentId) {
           log(`[${scriptName}] Failed to create new segment`);
@@ -3320,21 +3529,19 @@
           return null;
         }
 
-        // Ensure primaryStreetId is valid (not null or undefined)
         let validPrimaryStreetId = oldPrimaryStreetId;
         if (!validPrimaryStreetId) {
-          // Use a blank street in the current city
-          let segCityId = getTopCity()?.id;
-          if (!segCityId) {
-            // fallback to country if city is not available
-            segCityId = getCurrentCountry()?.id;
-          }
-          let blankStreet = wmeSDK.DataModel.Streets.getStreet({
+            let targetCity = await getTopCity();
+            if (!targetCity || targetCity.isEmpty || targetCity.name === undefined) {
+              targetCity = await getOrCreateEmptyCity();
+            }
+            const segCityId = targetCity.id;
+            let blankStreet = await wmeSDK.DataModel.Streets.getStreet({
             cityId: segCityId,
             streetName: '',
           });
           if (!blankStreet) {
-            blankStreet = wmeSDK.DataModel.Streets.addStreet({
+              blankStreet = await wmeSDK.DataModel.Streets.addStreet({
               streetName: '',
               cityId: segCityId,
             });
@@ -3342,9 +3549,8 @@
           validPrimaryStreetId = blankStreet.id;
         }
 
-        // Restore address with valid primaryStreetId
         log(`[${scriptName}] Restoring address for new segment ${newSegmentId}`);
-        wmeSDK.DataModel.Segments.updateAddress({
+          await wmeSDK.DataModel.Segments.updateAddress({
           segmentId: newSegmentId,
           addressData: {
           primaryStreetId: validPrimaryStreetId,
@@ -3352,10 +3558,9 @@
           },
         });
 
-        // If we have connected segment name data to copy, apply it now
         if (copyConnectedNameData && copyConnectedNameData.primaryStreetId) {
           log(`[${scriptName}] Applying connected segment name data`);
-          wmeSDK.DataModel.Segments.updateAddress({
+            await wmeSDK.DataModel.Segments.updateAddress({
             segmentId: newSegmentId,
             addressData: {
             primaryStreetId: copyConnectedNameData.primaryStreetId,
@@ -3364,21 +3569,17 @@
           });
         }
 
-        // Reselect new segment
-        wmeSDK.Editing.setSelection({ selection: { ids: [newSegmentId], objectType: 'segment' } });
+          await wmeSDK.Editing.setSelection({ selection: { ids: [newSegmentId], objectType: 'segment' } });
 
-        // If converting from pedestrian to routable, enable all turns
         if (currentIsPed && !targetIsPed) {
-          // Use setTimeout to ensure segment is fully created before enabling turns
-          setTimeout(() => {
+            settle(300).then(() => {
             log(`[${scriptName}] Enabling turns after conversion from pedestrian to routable type`);
             enableAllTurnsForSegment(newSegmentId);
-          }, 300);
+            });
         }
 
         log(`[${scriptName}] Successfully recreated segment: ${segmentId} -> ${newSegmentId}`);
         
-        // Show success message
         const successMsg = currentIsPed 
           ? 'Segment successfully converted from Pedestrian type to regular street type!'
           : 'Segment successfully converted to Pedestrian type!';
@@ -3389,7 +3590,6 @@
         }
         
         return newSegmentId;
-        
       } catch (error) {
         log(`[${scriptName}] Error during segment recreation: ${error.message}`);
         console.error(`[${scriptName}] Segment recreation error:`, error);
@@ -3402,27 +3602,24 @@
       }
       };
       
-      // Show confirmation dialog
       if (WazeToastr?.Alerts?.confirm) {
         WazeToastr.Alerts.confirm(
           scriptName,
           swapMsg,
-          performRecreation, // OK callback - perform the recreation
+          performRecreation,
           () => {
-            // User cancelled
             log(`[${scriptName}] Segment recreation cancelled by user`);
           },
           'Continue',
           'Cancel'
         );
-        return undefined; // Return undefined to indicate async dialog is pending
+        return undefined;
       } else if (!window.confirm(swapMsg)) {
         log(`[${scriptName}] Segment recreation cancelled by user`);
-        return null; // Cancel operation
+        return null;
       }
       
-      // For window.confirm (synchronous), perform recreation immediately
-      return performRecreation();
+      return await performRecreation();
     }
     return segmentId;
   }
@@ -3444,37 +3641,174 @@
     }
   }
 
-  // Helper: Count U-turns at a specific node
-  // @param {number} nodeId - The node ID
-  // @return {{allowed: number, disallowed: number}}
-  function countNodeUturns(nodeId) {
-    let turns = wmeSDK.DataModel.Turns.getTurnsThroughNode({ nodeId });
-    turns = turns.filter((turn) => turn.isUTurn);
+  // Helper: A U-turn is only physically possible on a two-way segment.
+  // Guards every legacy U-turn mutation path so a one-way segment can never
+  // have its (nonsensical) U-turn record flipped to ALLOW.
+  // Uses the SDK Segment.isTwoWay flag; falls back to isDrivable + direction
+  // when the property is missing during early init. Returns false on error,
+  // so the safe default is "not editable" rather than "assume two-way".
+  // @param {number} segmentId - The segment ID
+  // @return {boolean} true only when the segment is confirmed two-way
+  async function isTwoWaySegmentForUturn(segmentId) {
+    try {
+      const seg = await wmeSDK.DataModel.Segments.getById({ segmentId });
+      if (!seg) return false;
+      if (typeof seg.isTwoWay === 'boolean') return seg.isTwoWay;
+      const dir = typeof getDirectionFromSegment === 'function' ? getDirectionFromSegment(seg) : null;
+      return dir === 'TWO_WAY';
+    } catch (e) {
+      log(`[EZRoad] isTwoWaySegmentForUturn: could not resolve segment ${segmentId}: ${e.message}`);
+      return false;
+    }
+  }
+
+  async function disallowOneWaySegmentUturns(segmentId) {
+    if (!segmentId) return 0;
+    if (await isTwoWaySegmentForUturn(segmentId)) return 0;
+
+    const sdkSeg = await wmeSDK.DataModel.Segments.getById({ segmentId });
+    if (!sdkSeg) {
+      log(`[EZRoad] disallowOneWaySegmentUturns: segment ${segmentId} not found`);
+      return 0;
+    }
+
+    if (typeof W === 'undefined' || !W.model || !W.model.getTurnGraph || !W.model.actionManager) {
+      log('[EZRoad] disallowOneWaySegmentUturns: W model not available');
+      return 0;
+    }
+    if (!ensureWazeActionSetTurnLoaded()) {
+      log('[EZRoad] disallowOneWaySegmentUturns: WazeActionSetTurn not available');
+      return 0;
+    }
+
+    let fixed = 0;
+    const nodeIds = [sdkSeg.fromNodeId, sdkSeg.toNodeId].filter((nodeId) => nodeId != null);
+    for (const nodeId of nodeIds) {
+      try {
+        if (!(await wmeSDK.DataModel.Turns.canEditTurnsThroughNode({ nodeId }))) continue;
+
+        // Check this segment's own U-turn directly via isTurnAllowed instead of
+        // getTurnsThroughNode, which throws if any *other* segment at the node
+        // is outside the loaded viewport.
+        const uturnAllowed = await wmeSDK.DataModel.Turns.isTurnAllowed({
+          fromSegmentId: segmentId,
+          nodeId,
+          toSegmentId: segmentId,
+        });
+        if (!uturnAllowed) continue;
+
+        const wNode = W.model.nodes.getObjectById(nodeId);
+        const wSeg = W.model.segments.getObjectById(segmentId);
+        if (!wNode || !wSeg) continue;
+
+        const wTurn = W.model.getTurnGraph().getTurnThroughNode(wNode, wSeg, wSeg);
+        if (!wTurn) continue;
+
+        W.model.actionManager.add(
+          new WazeActionSetTurn(
+            W.model.getTurnGraph(),
+            wTurn.withTurnData(wTurn.getTurnData().withState(0)) // 0 = DISALLOW
+          )
+        );
+        fixed += 1;
+        log(`[EZRoad] Cleaned up invalid allowed U-turn at node ${nodeId} on one-way segment ${segmentId}`);
+      } catch (e) {
+        log(`[EZRoad] disallowOneWaySegmentUturns: node ${nodeId} failed: ${e.message}`);
+      }
+    }
+
+    return fixed;
+  }
+
+  let _uturnReconcileTimer = null;
+  function scheduleUturnReconcile() {
+    if (_uturnReconcileTimer) clearTimeout(_uturnReconcileTimer);
+    _uturnReconcileTimer = setTimeout(async () => {
+      _uturnReconcileTimer = null;
+      try {
+        const selection = await wmeSDK.Editing.getSelection();
+        const candidates = new Set();
+        if (selection && selection.objectType === 'segment' && selection.ids) {
+          selection.ids.forEach((id) => candidates.add(id));
+        }
+
+        let totalFixed = 0;
+        for (const segmentId of candidates) {
+          try {
+            totalFixed += await disallowOneWaySegmentUturns(segmentId);
+          } catch (e) {
+            log(`[EZRoad] reconcile(${segmentId}) failed: ${e.message}`);
+          }
+        }
+        if (totalFixed > 0) {
+          log(`[EZRoad] Reconcile: disallowed ${totalFixed} invalid U-turn(s) after edit`);
+        }
+      } catch (e) {
+        log(`[EZRoad] scheduleUturnReconcile failed: ${e.message}`);
+      }
+    }, 250);
+  }
+
+  // Helper: Safely get U-turn records through a node, falling back to loaded
+  // connectedSegmentIds if getTurnsThroughNode throws due to an unloaded neighbor
+  // segment outside the current viewport.
+  async function getNodeUturnsSafe(nodeId) {
+    try {
+      const turns = await wmeSDK.DataModel.Turns.getTurnsThroughNode({ nodeId });
+      return turns.filter((turn) => turn.isUTurn);
+    } catch (e) {
+      log(`[EZRoad] getTurnsThroughNode(${nodeId}) failed (likely partial/edge node): ${e.message} — falling back to loaded connected segments`);
+      const node = await wmeSDK.DataModel.Nodes.getById({ nodeId });
+      if (!node || !Array.isArray(node.connectedSegmentIds)) return [];
+      const fallbackTurns = [];
+      for (const segId of node.connectedSegmentIds) {
+        try {
+          const seg = await wmeSDK.DataModel.Segments.getById({ segmentId: segId });
+          if (!seg) continue;
+          const isAllowed = await wmeSDK.DataModel.Turns.isTurnAllowed({
+            fromSegmentId: segId,
+            nodeId,
+            toSegmentId: segId,
+          });
+          fallbackTurns.push({
+            id: `${segId}_${nodeId}_${segId}`,
+            fromSegmentId: segId,
+            toSegmentId: segId,
+            nodeId,
+            isUTurn: true,
+            isAllowed,
+          });
+        } catch (segErr) {
+          // Skip unloaded/inaccessible segment
+        }
+      }
+      return fallbackTurns;
+    }
+  }
+
+  async function countNodeUturns(nodeId) {
+    const turns = await getNodeUturnsSafe(nodeId);
     return {
       allowed: turns.filter((turn) => turn.isAllowed).length,
-      disallowed: turns.filter((turn) => !turn.isAllowed).length
+      disallowed: turns.filter((turn) => !turn.isAllowed).length,
     };
   }
 
-  // Helper: Count all U-turns in the current map view
-  // @return {{nodes: number, allowed: number, disallowed: number}}
-  function countAllUturns() {
+  async function countAllUturns() {
     const counters = {
       nodes: 0,
       allowed: 0,
-      disallowed: 0
+      disallowed: 0,
     };
     
     try {
-      // Nodes.getAll() returns a Node[] (each Node: { id, geometry, connectedSegmentIds }).
-      const nodes = wmeSDK.DataModel.Nodes.getAll();
+      const nodes = await wmeSDK.DataModel.Nodes.getAll();
       
       for (const node of nodes) {
         if (!node || !node.connectedSegmentIds || node.connectedSegmentIds.length < 2) continue;
 
-        // Guard per node: one bad turn record must not discard the whole tally.
         try {
-          const counter = countNodeUturns(node.id);
+          const counter = await countNodeUturns(node.id);
           if (counter.allowed > 0 || counter.disallowed > 0) {
             counters.nodes++;
             counters.allowed += counter.allowed;
@@ -3491,15 +3825,13 @@
     return counters;
   }
 
-  // Helper: Get the currently selected node using SDK selection API
-  function getSelectedNode() {
+  async function getSelectedNode() {
     try {
-      const selection = wmeSDK.Editing.getSelection();
+      const selection = await wmeSDK.Editing.getSelection();
       
-      // Check if exactly one node is selected
       if (selection && selection.objectType === 'node' && selection.ids.length === 1) {
         const nodeId = selection.ids[0];
-        return { id: nodeId }; // Return object with id property for compatibility
+        return { id: nodeId };
       }
       
       return null;
@@ -3508,28 +3840,23 @@
     }
   }
 
-  // Helper: Create or update U-turn panel when node is selected
   let uTurnPanelContainer = null;
-  let createPanelRetry = null; // Retry timeout reference
+  let createPanelRetry = null;
   
   function createUTurnPanel(retryCount = 0) {
-    // Clear any pending retries
     if (createPanelRetry) {
       clearTimeout(createPanelRetry);
       createPanelRetry = null;
     }
     
-    // Remove existing panel first
     removeUTurnPanel();
     
     try {
-      // Find the connections-edit container in the node panel
       let connectionsContainer = document.querySelector('.connections-edit');
       
       if (!connectionsContainer) {
         log(`[EZRoad] connections-edit container not found (attempt ${retryCount + 1}/5)`);
         
-        // Retry up to 5 times with 100ms delays for DOM to update
         if (retryCount < 5) {
           createPanelRetry = setTimeout(() => createUTurnPanel(retryCount + 1), 100);
           return;
@@ -3545,16 +3872,14 @@
       container.className = 'ezroad-uturns-container';
       container.style.marginTop = '12px';
       container.style.paddingTop = '12px';
-      container.style.borderTop = '1px solid #e0e0e0';
+      container.style.borderTop = '1px solid var(--hairline, #dadce0)';
       
-      // Title
       const title = document.createElement('p');
       title.innerHTML = '<strong>U-Turns</strong>';
       title.style.margin = '0 0 8px 0';
       title.style.fontSize = '14px';
       container.appendChild(title);
       
-      // Counter text
       const counterText = document.createElement('p');
       counterText.id = 'ezroad-uturns-counter-text';
       counterText.style.fontSize = '12px';
@@ -3562,7 +3887,6 @@
       counterText.style.color = 'inherit';
       container.appendChild(counterText);
       
-      // Allow button
       const allowBtn = document.createElement('wz-button');
       allowBtn.id = 'ezroad-uturns-allow-btn';
       allowBtn.color = 'shadowed';
@@ -3571,13 +3895,12 @@
       allowBtn.style.marginBottom = '4px';
       allowBtn.style.display = 'none';
       allowBtn.style.width = '100%';
-      allowBtn.addEventListener('click', () => {
-        const node = getSelectedNode();
-        if (node) switchNodeUturn(node.id, true);
+      allowBtn.addEventListener('click', async () => {
+        const node = await getSelectedNode();
+        if (node) await switchNodeUturn(node.id, true);
       });
       container.appendChild(allowBtn);
       
-      // Disallow button
       const disallowBtn = document.createElement('wz-button');
       disallowBtn.id = 'ezroad-uturns-disallow-btn';
       disallowBtn.color = 'shadowed';
@@ -3585,13 +3908,12 @@
       disallowBtn.innerHTML = 'Disallow All U-Turns';
       disallowBtn.style.display = 'none';
       disallowBtn.style.width = '100%';
-      disallowBtn.addEventListener('click', () => {
-        const node = getSelectedNode();
-        if (node) switchNodeUturn(node.id, false);
+      disallowBtn.addEventListener('click', async () => {
+        const node = await getSelectedNode();
+        if (node) await switchNodeUturn(node.id, false);
       });
       container.appendChild(disallowBtn);
       
-      // Append to connections container
       connectionsContainer.appendChild(container);
       uTurnPanelContainer = container;
       log('[EZRoad] U-turn panel created successfully');
@@ -3601,9 +3923,7 @@
     }
   }
 
-  // Helper: Remove U-turn panel
   function removeUTurnPanel() {
-    // Clear any pending retry timeouts
     if (createPanelRetry) {
       clearTimeout(createPanelRetry);
       createPanelRetry = null;
@@ -3616,13 +3936,12 @@
     }
   }
 
-  // Helper: Update U-turn panel counter and button visibility
-  function updateUTurnPanel() {
+  async function updateUTurnPanel() {
     try {
-      const node = getSelectedNode();
+      const node = await getSelectedNode();
       if (!node || !uTurnPanelContainer) return;
       
-      const counter = countNodeUturns(node.id);
+      const counter = await countNodeUturns(node.id);
       const counterText = document.getElementById('ezroad-uturns-counter-text');
       const allowBtn = document.getElementById('ezroad-uturns-allow-btn');
       const disallowBtn = document.getElementById('ezroad-uturns-disallow-btn');
@@ -3631,43 +3950,53 @@
         counterText.innerHTML = `Allowed: ${counter.allowed}<br/>Disallowed: ${counter.disallowed}`;
       }
       
-      // Show allow button only if there are disallowed U-turns
       if (allowBtn) allowBtn.style.display = counter.disallowed > 0 ? 'flex' : 'none';
-      // Show disallow button only if there are allowed U-turns
       if (disallowBtn) disallowBtn.style.display = counter.allowed > 0 ? 'flex' : 'none';
     } catch (e) {
       log(`[EZRoad] Error updating U-turn panel: ${e.message}`);
     }
   }
 
-  // Helper: Allow/Disallow all U-turns at a selected node
-  function switchNodeUturn(nodeId, status) {
+  async function switchNodeUturn(nodeId, status) {
     if (!nodeId) {
       log('[EZRoad] switchNodeUturn: No nodeId provided');
       return { success: false, message: 'No node selected' };
     }
     
-    // Ensure WazeActionSetTurn is available
     if (!ensureWazeActionSetTurnLoaded()) {
       log('[EZRoad] switchNodeUturn: Could not load WazeActionSetTurn');
       return { success: false, message: 'WazeActionSetTurn not available. Please wait for WME to fully load and try again.' };
     }
     
-    if (!wmeSDK.DataModel.Turns.canEditTurnsThroughNode({ nodeId })) {
+    if (!(await wmeSDK.DataModel.Turns.canEditTurnsThroughNode({ nodeId }))) {
       log(`[EZRoad] switchNodeUturn: Cannot edit turns at node ${nodeId}`);
       return { success: false, message: 'Cannot edit turns at this node' };
     }
     
-    let turns = wmeSDK.DataModel.Turns.getTurnsThroughNode({ nodeId });
-    turns = turns.filter((turn) => turn.isUTurn);
-    turns = turns.filter((turn) => turn.isAllowed !== status);
+    let allTurns = await getNodeUturnsSafe(nodeId);
+    allTurns = allTurns.filter((turn) => turn.isUTurn && turn.isAllowed !== status);
+
+    const turnsBeforeTwoWayGuard = allTurns.length;
+    const turns = [];
+    for (const turn of allTurns) {
+      if (await isTwoWaySegmentForUturn(turn.fromSegmentId)) {
+        turns.push(turn);
+      }
+    }
+    const skippedOneWayCount = turnsBeforeTwoWayGuard - turns.length;
+    if (skippedOneWayCount > 0) {
+      log(`[EZRoad] switchNodeUturn: skipped ${skippedOneWayCount} U-turn(s) on one-way segment(s) at node ${nodeId}`);
+    }
     
     if (turns.length === 0) {
+      if (skippedOneWayCount > 0) {
+        log(`[EZRoad] Node ${nodeId}: no two-way U-turns to change (skipped ${skippedOneWayCount} one-way)`);
+        return { success: false, message: `No two-way U-turns to change at this node (${skippedOneWayCount} one-way skipped)`, count: 0 };
+      }
       log(`[EZRoad] Node ${nodeId}: all U-turns are already ${status ? 'ALLOWED' : 'DISALLOWED'}`);
       return { success: true, message: `All U-turns already ${status ? 'allowed' : 'disallowed'}`, count: 0 };
     }
     
-    // Use W model with SDK node ID
     try {
       if (typeof W === 'undefined' || !W.model || !W.model.getTurnGraph || !W.model.actionManager) {
         log('[EZRoad] switchNodeUturn: W model not available');
@@ -3690,7 +4019,7 @@
             W.model.actionManager.add(
               new WazeActionSetTurn(
                 W.model.getTurnGraph(),
-                wTurn.withTurnData(wTurn.getTurnData().withState(status ? 1 : 0)) // 1 = ALLOW, 0 = DISALLOW
+                wTurn.withTurnData(wTurn.getTurnData().withState(status ? 1 : 0))
               )
             );
             successCount++;
@@ -3699,35 +4028,33 @@
         }
       }
       
-      updateUTurnPanel();
+      await updateUTurnPanel();
       return { success: true, message: `${successCount} U-turns ${status ? 'allowed' : 'disallowed'}`, count: successCount };
     } catch (e) {
       log(`[EZRoad] Error switching node U-turns: ${e.message}`);
-      updateUTurnPanel();
+      await updateUTurnPanel();
       return { success: false, message: `Error: ${e.message}` };
     }
   }
 
-  // Helper: Toggle U-turn for a specific segment direction (checks current state, then flips)
-  function switchSegmentUturn(segmentId, direction = 'A') {
+  async function switchSegmentUturn(segmentId, direction = 'A') {
     if (!segmentId) {
       log('[EZRoad] switchSegmentUturn: No segmentId provided');
       return { success: false, message: 'No segment provided' };
     }
     
-    // Ensure WazeActionSetTurn is available
     if (!ensureWazeActionSetTurnLoaded()) {
       log('[EZRoad] switchSegmentUturn: Could not load WazeActionSetTurn');
       return { success: false, message: 'WazeActionSetTurn not available. Please wait for WME to fully load and try again.' };
     }
     
-    const segment = wmeSDK.DataModel.Segments.getById({ segmentId });
+    const segment = await wmeSDK.DataModel.Segments.getById({ segmentId });
     if (!segment) {
       log(`[EZRoad] switchSegmentUturn: Segment ${segmentId} not found`);
       return { success: false, message: 'Segment not found' };
     }
     
-    if (!segment.isTwoWay) {
+    if (!(await isTwoWaySegmentForUturn(segmentId))) {
       log(`[EZRoad] switchSegmentUturn: Segment ${segmentId} is not two-way`);
       return { success: false, message: 'Segment is not two-way' };
     }
@@ -3738,26 +4065,22 @@
       return { success: false, message: `No node at direction ${direction}` };
     }
     
-    if (!wmeSDK.DataModel.Turns.canEditTurnsThroughNode({ nodeId })) {
+    try {
+      if (!(await wmeSDK.DataModel.Turns.canEditTurnsThroughNode({ nodeId }))) {
       log(`[EZRoad] switchSegmentUturn: Cannot edit turns at node ${nodeId}`);
       return { success: false, message: 'Cannot edit turns at this node' };
     }
     
-    // Get current state
-    let isCurrentlyAllowed = wmeSDK.DataModel.Turns.isTurnAllowed({ fromSegmentId: segmentId, nodeId: nodeId, toSegmentId: segmentId });
-    let newStatus = !isCurrentlyAllowed; // Toggle
-    
-    let turns = wmeSDK.DataModel.Turns.getTurnsThroughNode({ nodeId });
-    turns = turns.filter((turn) => turn.isUTurn);
-    turns = turns.filter((turn) => turn.fromSegmentId === segmentId && turn.toSegmentId === segmentId);
-    
-    if (turns.length === 0) {
-      log(`[EZRoad] switchSegmentUturn: No U-turn found at segment ${segmentId} direction ${direction}`);
-      return { success: false, message: 'No U-turn found' };
-    }
-    
-    // Use W model with SDK node ID
-    try {
+      // Query this segment's own U-turn directly via isTurnAllowed — do NOT call
+      // getTurnsThroughNode({ nodeId }), which throws if any *other* segment at the
+      // node is outside the loaded viewport.
+      const isCurrentlyAllowed = await wmeSDK.DataModel.Turns.isTurnAllowed({
+        fromSegmentId: segmentId,
+        nodeId: nodeId,
+        toSegmentId: segmentId,
+      });
+      const newStatus = !isCurrentlyAllowed;
+
       if (typeof W === 'undefined' || !W.model || !W.model.getTurnGraph || !W.model.actionManager) {
         log('[EZRoad] switchSegmentUturn: W model not available');
         return { success: false, message: 'W model not available' };
@@ -3774,40 +4097,49 @@
       const turn = W.model.getTurnGraph().getTurnThroughNode(wNode, wSeg, wSeg);
       if (!turn) {
         log(`[EZRoad] switchSegmentUturn: Could not get turn through node`);
-        return { success: false, message: 'Could not retrieve turn' };
+        return { success: false, message: 'No U-turn found' };
       }
       
       W.model.actionManager.add(
         new WazeActionSetTurn(
           W.model.getTurnGraph(),
-          turn.withTurnData(turn.getTurnData().withState(newStatus ? 1 : 0)) // 1 = ALLOW, 0 = DISALLOW (toggle)
+          turn.withTurnData(turn.getTurnData().withState(newStatus ? 1 : 0))
         )
       );
       
       log(`[EZRoad] U-turn at segment ${segmentId} direction ${direction} toggled to ${newStatus ? 'ALLOW' : 'DISALLOW'}`);
-      updateUTurnPanel();
+      await updateUTurnPanel();
       return { success: true, message: `U-turn toggled to ${newStatus ? 'allowed' : 'disallowed'}`, count: 1 };
     } catch (e) {
       log(`[EZRoad] Error toggling segment U-turn: ${e.message}`);
-      updateUTurnPanel();
+      await updateUTurnPanel();
       return { success: false, message: `Error: ${e.message}` };
     }
   }
 
-  const handleUpdate = () => {
-    const selection = wmeSDK.Editing.getSelection();
+  const handleUpdate = async (retryCount = 0) => {
+    const selection = await wmeSDK.Editing.getSelection();
 
-    if (!selection || selection.objectType !== 'segment') return;
+    if (!selection || selection.objectType !== 'segment' || !selection.ids || selection.ids.length === 0) return;
 
-    // Ensure segments are loaded before processing
+    if (!(await wmeSDK.Editing.isEditingAllowed())) {
+      if (WazeToastr?.Alerts) {
+        WazeToastr.Alerts.warning(`${scriptName}`, 'Editing is not currently allowed.', false, false, 3000);
+      }
+      return;
+    }
+
+    // Ensure segments are loaded before processing (bounded retries)
     try {
-      // Validate that segments exist and are accessible
-      for (let id of selection.ids) {
-        const seg = wmeSDK.DataModel.Segments.getById({ segmentId: id });
+      for (const id of selection.ids) {
+        const seg = await wmeSDK.DataModel.Segments.getById({ segmentId: id });
         if (!seg) {
-          log(`Segment ${id} not fully loaded, waiting...`);
-          // Retry after a short delay
-          setTimeout(() => handleUpdate(), 200);
+          if (retryCount < 5) {
+            log(`Segment ${id} not fully loaded, waiting... (retry ${retryCount + 1}/5)`);
+            setTimeout(() => handleUpdate(retryCount + 1), 200);
+          } else {
+            log(`Segment ${id} still unavailable after 5 retries, aborting update.`);
+          }
           return;
         }
       }
@@ -3826,42 +4158,53 @@
     let updatedCityName = false;
     let updatedSegmentName = false;
     let updatedUTurn = false;
-    const updatePromises = [];
 
     // If copySegmentAttributes is checked, copy all attributes from a connected segment
     if (options.copySegmentAttributes && !window.suppressCopySegmentAttributes) {
-      selection.ids.forEach((id) => {
-        updatePromises.push(
-          delayedUpdate(() => {
+      for (const id of selection.ids) {
+        await runPhase(async () => {
             try {
-              const seg = wmeSDK.DataModel.Segments.getById({ segmentId: id });
+            const seg = await wmeSDK.DataModel.Segments.getById({ segmentId: id });
+            if (!seg) return;
               const fromNode = seg.fromNodeId;
               const toNode = seg.toNodeId;
-              const connectedSegIds = getConnectedSegmentIDs(id);
-              // Gather all segments connected to both nodes (excluding self)
-              const fromNodeSegs = connectedSegIds.map((sid) => wmeSDK.DataModel.Segments.getById({ segmentId: sid })).filter((s) => s && (s.fromNodeId === fromNode || s.fromNodeId === toNode || s.toNodeId === fromNode || s.toNodeId === toNode) && s.id !== id);
-              // Prefer the first fromNode segment with a valid primary street name (and optionally other attributes)
-              let preferredSeg = fromNodeSegs.find((s) => {
-                if (!s) return false;
-                const street = wmeSDK.DataModel.Streets.getById({ streetId: s.primaryStreetId });
-                return street && street.name;
-              });
+            const connectedSegIds = await getConnectedSegmentIDs(id);
+            const loadedConnected = await Promise.all(
+              connectedSegIds.map((sid) => wmeSDK.DataModel.Segments.getById({ segmentId: sid }))
+            );
+            const fromNodeSegs = loadedConnected.filter(
+              (s) =>
+                s &&
+                (s.fromNodeId === fromNode || s.fromNodeId === toNode || s.toNodeId === fromNode || s.toNodeId === toNode) &&
+                s.id !== id
+            );
+
+            let preferredSeg = null;
+            for (const s of fromNodeSegs) {
+              if (!s || !s.primaryStreetId) continue;
+              const street = await wmeSDK.DataModel.Streets.getById({ streetId: s.primaryStreetId });
+              if (street && street.name) {
+                preferredSeg = s;
+                break;
+              }
+            }
+
               let segsToTry = [];
               if (preferredSeg) {
                 segsToTry.push(preferredSeg.id);
-                // Add the rest, excluding preferredSeg.id
                 segsToTry = segsToTry.concat(connectedSegIds.filter((cid) => cid !== preferredSeg.id));
               } else {
                 segsToTry = connectedSegIds;
               }
+
               let found = false;
-              for (let connectedSegId of segsToTry) {
-                const connectedSeg = wmeSDK.DataModel.Segments.getById({ segmentId: connectedSegId });
-                if (!connectedSeg) continue;
-                const street = wmeSDK.DataModel.Streets.getById({ streetId: connectedSeg.primaryStreetId });
+            for (const connectedSegId of segsToTry) {
+              const connectedSeg = await wmeSDK.DataModel.Segments.getById({ segmentId: connectedSegId });
+              if (!connectedSeg || !connectedSeg.primaryStreetId) continue;
+              const street = await wmeSDK.DataModel.Streets.getById({ streetId: connectedSeg.primaryStreetId });
                 if (street && street.name) {
                   try {
-                    wmeSDK.DataModel.Segments.updateSegment({
+                  await wmeSDK.DataModel.Segments.updateSegment({
                       segmentId: id,
                       fwdSpeedLimit: connectedSeg.fwdSpeedLimit,
                       revSpeedLimit: connectedSeg.revSpeedLimit,
@@ -3873,7 +4216,6 @@
                     });
                   } catch (updateError) {
                     log(`[${scriptName}] updateSegment error (will retry with individual properties): ` + updateError);
-                    // Fallback: try updating properties individually
                     const propsToTry = [
                       { name: 'fwdSpeedLimit', value: connectedSeg.fwdSpeedLimit },
                       { name: 'revSpeedLimit', value: connectedSeg.revSpeedLimit },
@@ -3882,12 +4224,12 @@
                       { name: 'elevationLevel', value: connectedSeg.elevationLevel },
                       { name: 'direction', value: getDirectionFromSegment(connectedSeg) },
                     ];
-                    for (let prop of propsToTry) {
+                  for (const prop of propsToTry) {
                       try {
                         if (prop.value !== undefined && prop.value !== null) {
                           const updateObj = { segmentId: id };
                           updateObj[prop.name] = prop.value;
-                          wmeSDK.DataModel.Segments.updateSegment(updateObj);
+                        await wmeSDK.DataModel.Segments.updateSegment(updateObj);
                         }
                       } catch (e) {
                         log(`[${scriptName}] Failed to update ${prop.name}: ` + e);
@@ -3895,7 +4237,7 @@
                     }
                   }
                   try {
-                    wmeSDK.DataModel.Segments.updateAddress({
+                  await wmeSDK.DataModel.Segments.updateAddress({
                       segmentId: id,
                       addressData: {
                       primaryStreetId: connectedSeg.primaryStreetId,
@@ -3910,23 +4252,26 @@
                   break;
                 }
               }
-              // If no connected segment with valid street name was found, fallback to any connected segment (like the other logic)
+
               if (!found) {
                 let fallbackSegId = null;
-                const segObj = wmeSDK.DataModel.Segments.getById({ segmentId: id });
-                const fromNode = segObj.fromNodeId;
-                const toNode = segObj.toNodeId;
-                const allSegs = wmeSDK.DataModel.Segments.getAll();
-                for (let s of allSegs) {
-                  if (s.id !== id && (s.fromNodeId === fromNode || s.toNodeId === fromNode || s.fromNodeId === toNode || s.toNodeId === toNode)) {
+              const segObj = await wmeSDK.DataModel.Segments.getById({ segmentId: id });
+              if (segObj) {
+                const fNode = segObj.fromNodeId;
+                const tNode = segObj.toNodeId;
+                const allSegs = await wmeSDK.DataModel.Segments.getAll();
+                for (const s of allSegs) {
+                  if (s.id !== id && (s.fromNodeId === fNode || s.toNodeId === fNode || s.fromNodeId === tNode || s.toNodeId === tNode)) {
                     fallbackSegId = s.id;
                     break;
                   }
+                  }
                 }
                 if (fallbackSegId) {
-                  const connectedSeg = wmeSDK.DataModel.Segments.getById({ segmentId: fallbackSegId });
+                const connectedSeg = await wmeSDK.DataModel.Segments.getById({ segmentId: fallbackSegId });
+                if (connectedSeg) {
                   try {
-                    wmeSDK.DataModel.Segments.updateSegment({
+                    await wmeSDK.DataModel.Segments.updateSegment({
                       segmentId: id,
                       fwdSpeedLimit: connectedSeg.fwdSpeedLimit,
                       revSpeedLimit: connectedSeg.revSpeedLimit,
@@ -3938,7 +4283,6 @@
                     });
                   } catch (updateError) {
                     log(`[${scriptName}] updateSegment error in fallback (will retry with individual properties): ` + updateError);
-                    // Fallback: try updating properties individually
                     const propsToTry = [
                       { name: 'fwdSpeedLimit', value: connectedSeg.fwdSpeedLimit },
                       { name: 'revSpeedLimit', value: connectedSeg.revSpeedLimit },
@@ -3947,12 +4291,12 @@
                       { name: 'elevationLevel', value: connectedSeg.elevationLevel },
                       { name: 'direction', value: getDirectionFromSegment(connectedSeg) },
                     ];
-                    for (let prop of propsToTry) {
+                    for (const prop of propsToTry) {
                       try {
                         if (prop.value !== undefined && prop.value !== null) {
                           const updateObj = { segmentId: id };
                           updateObj[prop.name] = prop.value;
-                          wmeSDK.DataModel.Segments.updateSegment(updateObj);
+                          await wmeSDK.DataModel.Segments.updateSegment(updateObj);
                         }
                       } catch (e) {
                         log(`[${scriptName}] Failed to update ${prop.name}: ` + e);
@@ -3960,7 +4304,7 @@
                     }
                   }
                   try {
-                    wmeSDK.DataModel.Segments.updateAddress({
+                    await wmeSDK.DataModel.Segments.updateAddress({
                       segmentId: id,
                       addressData: {
                       primaryStreetId: connectedSeg.primaryStreetId,
@@ -3972,6 +4316,7 @@
                   }
                   alertMessageParts.push(`[${scriptName}] Copied all attributes from connected segment.`);
                   log(`[${scriptName}] Copied all attributes from connected segment (fallback, no valid street name).`);
+                }
                 } else {
                   alertMessageParts.push(`[${scriptName}] No connected segment found to copy attributes.`);
                 }
@@ -3979,10 +4324,8 @@
             } catch (error) {
               console.error(`[${scriptName}] Error copying all attributes:`, error);
             }
-          }, 100)
-        );
       });
-      Promise.all(updatePromises).then(() => {
+      }
         if (alertMessageParts.length) {
           if (WazeToastr?.Alerts) {
             WazeToastr.Alerts.info(`${scriptName}`, alertMessageParts.join('<br>'), false, false, 5000);
@@ -3990,109 +4333,72 @@
             alert(`${scriptName} ` + alertMessageParts.join('\n'));
           }
         }
-        // --- AUTOSAVE LOGIC HERE ---
-        if (options.autosave) {
-          setTimeout(() => {
-            log(`[${scriptName}] Delayed Autosave starting...`);
-            wmeSDK.Editing.save().then(() => {
-              log(`[${scriptName}] Delayed Autosave completed.`);
-            });
-          }, 600);
-        }
-      });
+      await safeAutosave('Quick Update (Copy Attributes)');
       return;
     }
 
-    // Apply motorbike restriction ONCE for all selected segments (before individual updates)
-    let motorcycleRestrictionApplied = false;
+    // Apply motorbike restriction across ALL selected segments (awaited before individual updates; autosave handled at end)
     if (options.restrictExceptMotorbike) {
       log(`[${scriptName}] Applying motorbike restriction to all selected segments via WME SDK...`);
-      applyMotorbikeOnlyRestriction(selection.ids[0]).then((result) => {
-        if (result === true) {
-          if (WazeToastr?.Alerts) {
-            WazeToastr.Alerts.success(
-              `${scriptName}`,
-              `Motorbike-only restriction applied to ${selection.ids.length} segment(s) ✓`,
-              false,
-              false,
-              3000
-            );
-          }
-        } else if (result === 'no_permission') {
-          // Warning already shown by applyMotorbikeOnlyRestriction.
-          log(`[${scriptName}] Motorbike restriction skipped: no EDIT_PROPERTIES permission on segment ${selection.ids[0]}`);
-        } else {
-          if (WazeToastr?.Alerts) {
-            WazeToastr.Alerts.warning(
-              `${scriptName}`,
-              `Motorbike-only restriction could not be applied via the WME SDK. It may be locked above your rank or the segment may not support restrictions.`,
-              false,
-              false,
-              6000
-            );
-          }
-        }
-      }).catch((error) => {
-        console.error(`[${scriptName}] Error applying motorbike restriction:`, error);
-      });
-      motorcycleRestrictionApplied = true;
+      await applyMotorbikeOnlyRestrictionToSegments(selection.ids, { skipAutosave: true });
     }
 
-    // Flag to track if we need to wait for async confirmation dialog
     let waitingForConfirmation = false;
+    const processedSegmentIds = [];
 
-    selection.ids.forEach((origId, idx) => {
+    for (const origId of selection.ids) {
       let id = origId;
       let copyConnectedNameData = null;
-      // --- Pedestrian type switching logic ---
       if (options.roadType) {
-        // If copySegmentName is enabled and switching Street → Pedestrian, prefetch connected segment name
-        const seg = wmeSDK.DataModel.Segments.getById({ segmentId: id });
+        const seg = await wmeSDK.DataModel.Segments.getById({ segmentId: id });
+        if (!seg) continue;
         const currentIsPed = isNonDrivableType(seg.roadType);
         const targetIsPed = isNonDrivableType(options.roadType);
         if (!currentIsPed && targetIsPed && options.copySegmentName) {
-          // Find connected segment and store its name info
           const fromNode = seg.fromNodeId;
           const toNode = seg.toNodeId;
           let connectedSegId = null;
-          const allSegs = wmeSDK.DataModel.Segments.getAll();
-          for (let s of allSegs) {
+          const allSegs = await wmeSDK.DataModel.Segments.getAll();
+          for (const s of allSegs) {
             if (s.id !== id && (s.fromNodeId === fromNode || s.toNodeId === fromNode || s.fromNodeId === toNode || s.toNodeId === toNode)) {
               connectedSegId = s.id;
               break;
             }
           }
           if (connectedSegId) {
-            const connectedSeg = wmeSDK.DataModel.Segments.getById({ segmentId: connectedSegId });
+            const connectedSeg = await wmeSDK.DataModel.Segments.getById({ segmentId: connectedSegId });
+            if (connectedSeg) {
             copyConnectedNameData = {
               primaryStreetId: connectedSeg.primaryStreetId,
               alternateStreetIds: connectedSeg.alternateStreetIds || [],
             };
           }
         }
-        const newId = recreateSegmentIfNeeded(id, options.roadType, copyConnectedNameData);
-        if (newId === undefined) {
-          // Async confirmation dialog is pending - set flag and exit forEach
-          waitingForConfirmation = true;
-          return;
         }
-        if (!newId) return; // If failed or cancelled, skip further updates for this segment
+        const newId = await recreateSegmentIfNeeded(id, options.roadType, copyConnectedNameData);
+        if (newId === undefined) {
+          waitingForConfirmation = true;
+          break;
+        }
+        if (!newId) continue;
         if (newId !== id) {
-          id = newId; // Use the new segment ID for further updates
+          id = newId;
         }
       }
 
+      processedSegmentIds.push(id);
+
       // Consolidated: Road Type + Lock + Speed + Unpaved (single atomic SDK call)
-      updatePromises.push(
-        delayedUpdate(() => {
-          const seg = wmeSDK.DataModel.Segments.getById({ segmentId: id });
+      await runPhase(async () => {
+        const seg = await wmeSDK.DataModel.Segments.getById({ segmentId: id });
+        if (!seg) return;
           const updateObj = { segmentId: id };
           let hasUpdates = false;
 
           // --- Road Type ---
           if (options.roadType) {
             const selectedRoad = roadTypes.find((rt) => rt.value === options.roadType);
-            log(`[${scriptName}] Segment ID: ${id}, Current Road Type: ${seg.roadType}, Target Road Type: ${options.roadType}, Target Road Name : ${selectedRoad.name}`);
+          log(`[${scriptName}] Segment ID: ${id}, Current Road Type: ${seg.roadType}, Target Road Type: ${options.roadType}, Target Road Name : ${selectedRoad?.name}`);
             if (seg.roadType === options.roadType) {
               log(`[${scriptName}] Segment ID: ${id} already has the target road type: ${options.roadType}. Skipping update.`);
               alertMessageParts.push(`Road Type: <b>${roadTypeName(selectedRoad)} exists. Skipping update.</b>`);
@@ -4107,29 +4413,26 @@
 
           // --- Lock Level ---
           if (options.setLock) {
-            const rank = wmeSDK.State.getUserInfo().rank;
+          const userInfo = await wmeSDK.State.getUserInfo();
+          const rank = userInfo ? userInfo.rank : 0;
             const selectedRoad = roadTypes.find((rt) => rt.value === options.roadType);
             if (selectedRoad) {
               let lockSetting = options.locks.find((l) => l.id === selectedRoad.id);
               if (lockSetting) {
                 let toLock = lockSetting.lock;
                 if (toLock === 'HRCS') {
-                  toLock = getHighestSegLock(id);
+                toLock = await getHighestSegLock(id);
                 } else {
                   toLock = parseInt(toLock, 10);
-                  toLock = Math.max(toLock - 1, 0); // Adjust to 0-based rank, ensuring it does not go below 0
+                toLock = Math.max(toLock - 1, 0);
                 }
                 if (rank < toLock) toLock = rank;
 
                 log(`[${scriptName}] Lock level to set: ${toLock}`);
-                  let displayLockLevel = toLock === 'HRCS' || isNaN(toLock) ? 'HRCS' : `L${toLock + 1}`;
-                  let currentDisplayLockLevel;
-                  if (seg.lockRank === 'HRCS') {
-                    currentDisplayLockLevel = 'HRCS';
-                  } else {
-                    currentDisplayLockLevel = `L${seg.lockRank + 1}`;
-                  }
-                  if (seg.lockRank === toLock || (lockSetting.lock === 'HRCS' && currentDisplayLockLevel === displayLockLevel)) {
+              const displayLockLevel = isNaN(toLock) ? 'HRCS' : `L${toLock + 1}`;
+              const currentRankNum = seg.lockRank ?? 0;
+              const currentDisplayLockLevel = `L${currentRankNum + 1}`;
+              if (seg.lockRank === toLock || (lockSetting.lock === 'HRCS' && currentDisplayLockLevel === displayLockLevel && seg.lockRank !== null)) {
                     log(`[${scriptName}] Segment ID: ${id} already has the target lock level: ${displayLockLevel}. Skipping update.`);
                     alertMessageParts.push(`Lock Level: <b>${displayLockLevel} exists. Skipping update.</b>`);
                     updatedLockLevel = true;
@@ -4145,8 +4448,9 @@
 
           // --- Speed Limit ---
           if (options.updateSpeed) {
-            if (seg && isNonDrivableType(seg.roadType)) {
-              log(`Skipping speed limit update for Non-Drivable type segment (roadType: ${seg.roadType})`);
+          const targetRt = options.roadType || seg.roadType;
+          if (isNonDrivableType(targetRt)) {
+            log(`Skipping speed limit update for Non-Drivable type segment (roadType: ${targetRt})`);
               alertMessageParts.push(`Speed Limit: <b>Skipped (Non-Drivable type)</b>`);
               updatedSpeedLimit = true;
             } else {
@@ -4204,36 +4508,35 @@
             updatedPaved = true;
           } catch (e) {
             log('Error updating unpaved status via SDK: ' + e);
+          if (WazeToastr?.Alerts) {
             WazeToastr.Alerts.error(scriptName, `Error updating paved status: ${e.message}`, false, false, 5000);
+          }
           }
 
           // --- Execute single atomic update ---
           if (hasUpdates) {
             try {
-              wmeSDK.DataModel.Segments.updateSegment(updateObj);
+            await wmeSDK.DataModel.Segments.updateSegment(updateObj);
             } catch (error) {
               console.error(`[${scriptName}] Error updating segment:`, error);
             }
           }
-        }, 200)
-      );
+      });
 
-      // Handling the street
-      if (options.setStreet || options.setStreetCity || (!options.setStreet && !options.setStreetCity)) {
+      // Handling the street & city
+      await runPhase(async () => {
+        try {
         let city = null;
         let street = null;
-        const segment = wmeSDK.DataModel.Segments.getById({ segmentId: id });
-        // --- City assignment logic ---
+          const segment = await wmeSDK.DataModel.Segments.getById({ segmentId: id });
+          if (!segment) return;
+
         if (options.setStreetCity) {
-          // Checked: set city as none (empty city)
-          city = wmeSDK.DataModel.Cities.getAll().find((city) => city.isEmpty) || wmeSDK.DataModel.Cities.addCity({ cityName: '' });
+            city = await getOrCreateEmptyCity();
         } else {
-          // Unchecked: try top city, then connected segment's city, then fallback to none
           city = null;
-          // 1. Try top city
           try {
-          city = getTopCity();
-            // Validate city is fully loaded
+              city = await getTopCity();
             if (city && city.name === undefined) {
               log('Top city not fully loaded, will check connected segments');
               city = null;
@@ -4244,15 +4547,13 @@
           }
           log(`Top city: ${city ? `name="${city.name}", isEmpty=${city.isEmpty}, id=${city.id}` : 'null'}`);
 
-          // 2. If not found or empty, try connected segment's city
           if (!city || city.isEmpty) {
             log('Top city not found or empty, checking connected segments...');
             try {
-            const connectedAddress = getFirstConnectedSegmentAddress(id);
+                const connectedAddress = await getFirstConnectedSegmentAddress(id);
             if (connectedAddress && connectedAddress.city && connectedAddress.city.id) {
-              const connectedCity = wmeSDK.DataModel.Cities.getById({ cityId: connectedAddress.city.id });
+                  const connectedCity = await wmeSDK.DataModel.Cities.getById({ cityId: connectedAddress.city.id });
               log(`Connected segment city: ${connectedCity ? `name="${connectedCity.name}", isEmpty=${connectedCity.isEmpty}, id=${connectedCity.id}` : 'null'}`);
-                // Only use connected city if it's not empty and fully loaded
                 if (connectedCity && !connectedCity.isEmpty && connectedCity.name !== undefined) {
                 city = connectedCity;
               }
@@ -4264,27 +4565,24 @@
             }
           }
 
-          // 3. If still not found or empty, fallback to none
           if (!city || city.isEmpty) {
             log('No valid city found, using empty city');
-            city = wmeSDK.DataModel.Cities.getAll().find((city) => city.isEmpty) || wmeSDK.DataModel.Cities.addCity({ cityName: '' });
+              city = await getOrCreateEmptyCity();
           }
         }
-        // --- Street assignment logic ---
+
         if (options.setStreet) {
-          // Set street name to none and remove all alt street names
-          street = wmeSDK.DataModel.Streets.getStreet({
+            street = await wmeSDK.DataModel.Streets.getStreet({
             cityId: city.id,
             streetName: '',
           });
           if (!street) {
-            street = wmeSDK.DataModel.Streets.addStreet({
+              street = await wmeSDK.DataModel.Streets.addStreet({
               streetName: '',
               cityId: city.id,
             });
           }
-          // Remove all alternate street names
-          wmeSDK.DataModel.Segments.updateAddress({
+            await wmeSDK.DataModel.Segments.updateAddress({
             segmentId: id,
             addressData: {
             primaryStreetId: street.id,
@@ -4292,88 +4590,83 @@
             },
           });
         } else if (options.setStreetCity) {
-          // Use the same street name as current, but in the empty city for both primary and all alts
           const currentStreet =
             segment && segment.primaryStreetId
-              ? wmeSDK.DataModel.Streets.getById({
+                ? await wmeSDK.DataModel.Streets.getById({
                   streetId: segment.primaryStreetId,
                 })
               : null;
           const streetName = currentStreet ? currentStreet.name || '' : '';
-          street = wmeSDK.DataModel.Streets.getStreet({
+            street = await wmeSDK.DataModel.Streets.getStreet({
             cityId: city.id,
             streetName: streetName,
           });
           if (!street) {
-            street = wmeSDK.DataModel.Streets.addStreet({
+              street = await wmeSDK.DataModel.Streets.addStreet({
               streetName: streetName,
               cityId: city.id,
             });
           }
-          // For all alternate street names, set them to the empty city as well
           let newAltStreetIds = [];
           if (segment && segment.alternateStreetIds) {
-            segment.alternateStreetIds.forEach((altStreetId) => {
-              const altStreet = wmeSDK.DataModel.Streets.getById({ streetId: altStreetId });
+              for (const altStreetId of segment.alternateStreetIds) {
+                const altStreet = await wmeSDK.DataModel.Streets.getById({ streetId: altStreetId });
               if (altStreet && altStreet.name !== undefined) {
-                let altInCity = wmeSDK.DataModel.Streets.getStreet({
+                  let altInCity = await wmeSDK.DataModel.Streets.getStreet({
                   cityId: city.id,
                   streetName: altStreet.name || '',
                 });
                 if (!altInCity) {
-                  altInCity = wmeSDK.DataModel.Streets.addStreet({
+                    altInCity = await wmeSDK.DataModel.Streets.addStreet({
                     streetName: altStreet.name || '',
                     cityId: city.id,
                   });
                 }
                 newAltStreetIds.push(altInCity.id);
               }
-            });
           }
-          wmeSDK.DataModel.Segments.updateAddress({
+            }
+            await wmeSDK.DataModel.Segments.updateAddress({
             segmentId: id,
             addressData: {
             primaryStreetId: street.id,
             alternateStreetIds: newAltStreetIds,
             },
           });
-          pushCityNameAlert(city.id, alertMessageParts);
+            await pushCityNameAlert(city.id, alertMessageParts);
           updatedCityName = true;
         } else {
-          // If both setStreet and setStreetCity are unchecked, always update city for primary and alt names
           if (segment && (segment.primaryStreetId || (segment.alternateStreetIds && segment.alternateStreetIds.length))) {
-            // Update primary street to new city
-            let currentStreet = segment.primaryStreetId ? wmeSDK.DataModel.Streets.getById({ streetId: segment.primaryStreetId }) : null;
+              let currentStreet = segment.primaryStreetId ? await wmeSDK.DataModel.Streets.getById({ streetId: segment.primaryStreetId }) : null;
             let streetName = currentStreet ? currentStreet.name || '' : '';
             log(`Before getStreet/addStreet: cityId=${city.id}, streetName="${streetName}"`);
-            street = wmeSDK.DataModel.Streets.getStreet({ cityId: city.id, streetName });
+              street = await wmeSDK.DataModel.Streets.getStreet({ cityId: city.id, streetName });
             if (!street) {
               log(`Street not found, creating new street with cityId=${city.id}, streetName="${streetName}"`);
-              street = wmeSDK.DataModel.Streets.addStreet({ streetName, cityId: city.id });
+                street = await wmeSDK.DataModel.Streets.addStreet({ streetName, cityId: city.id });
             }
             log(`After getStreet/addStreet: street.id=${street?.id}, street.cityId=${street?.cityId}`);
-            // Update alt streets to new city
             let newAltStreetIds = [];
             if (segment && segment.alternateStreetIds && city) {
-              segment.alternateStreetIds.forEach((altStreetId) => {
-                const altStreet = wmeSDK.DataModel.Streets.getById({ streetId: altStreetId });
+                for (const altStreetId of segment.alternateStreetIds) {
+                  const altStreet = await wmeSDK.DataModel.Streets.getById({ streetId: altStreetId });
                 if (altStreet && altStreet.name !== undefined) {
-                  let altInCity = wmeSDK.DataModel.Streets.getStreet({
+                    let altInCity = await wmeSDK.DataModel.Streets.getStreet({
                     cityId: city.id,
                     streetName: altStreet.name || '',
                   });
                   if (!altInCity) {
-                    altInCity = wmeSDK.DataModel.Streets.addStreet({
+                      altInCity = await wmeSDK.DataModel.Streets.addStreet({
                       streetName: altStreet.name || '',
                       cityId: city.id,
                     });
                   }
                   newAltStreetIds.push(altInCity.id);
                 }
-              });
+                }
             }
             log(`About to updateAddress: cityId=${city.id}, street.id=${street.id}, altStreetIds=${newAltStreetIds.join(',')}`);
-            wmeSDK.DataModel.Segments.updateAddress({
+              await wmeSDK.DataModel.Segments.updateAddress({
               segmentId: id,
               addressData: {
               primaryStreetId: street.id,
@@ -4381,13 +4674,12 @@
               },
             });
           } else {
-            // New/empty street fallback - use the city we already determined above (from top city or connected segments)
             log(`Segment has no primary street, using determined city: ${city ? `id=${city.id}, name="${city.name}"` : 'null'}`);
-            street = wmeSDK.DataModel.Streets.getStreet({ cityId: city.id, streetName: '' });
+              street = await wmeSDK.DataModel.Streets.getStreet({ cityId: city.id, streetName: '' });
             if (!street) {
-              street = wmeSDK.DataModel.Streets.addStreet({ streetName: '', cityId: city.id });
+                street = await wmeSDK.DataModel.Streets.addStreet({ streetName: '', cityId: city.id });
             }
-            wmeSDK.DataModel.Segments.updateAddress({
+              await wmeSDK.DataModel.Segments.updateAddress({
               segmentId: id,
               addressData: {
               primaryStreetId: street.id,
@@ -4397,49 +4689,24 @@
           }
         }
         log(`City Name: ${city?.name}, City ID: ${city?.id}, Street ID: ${street?.id}`);
+        } catch (addrErr) {
+          log(`Error updating street/city for segment ${id}: ${addrErr}`);
       }
-
-
+      });
 
       // 3a. Copy segment name from connected segment if enabled
-      // =========================================================================
-      // TIER LOGIC for intelligent name copying:
-      //
-      // TIER 1 - Primary names MATCH:
-      //   - Preferred tier for merging alternate names
-      //   - Keeps selected segment's primary name unchanged
-      //   - Intelligently adds ONLY missing alternate names from connected segment
-      //   - Avoids duplicating names that already exist
-      //   - Prioritizes A-side segments first, then B-side if no A-side matches
-      //
-      // TIER 2 - Primary names DIFFER:
-      //   - Used when no TIER 1 (matching) segment is found
-      //   - Replaces primary name with connected segment's primary name
-      //   - Copies all alternate names from connected segment
-      //   - Prioritizes A-side segments first, then B-side if no A-side found
-      //
-      // TIER 3 - Selected segment has NO names:
-      //   - Used when selected segment has neither primary nor alternate names
-      //   - Copies everything (primary + all alternates) from connected segment
-      //   - Prioritizes A-side segments first, then B-side if no A-side found
-      //
-      // FALLBACK - No valid connected segment:
-      //   - If no connected segment has any names, skip copying
-      //   - No changes made to selected segment
-      // =========================================================================
-      updatePromises.push(
-        delayedUpdate(() => {
+      await runPhase(async () => {
           if (options.copySegmentName) {
             try {
-              const seg = wmeSDK.DataModel.Segments.getById({ segmentId: id });
-              // Per WME SDK docs: reverseDirection=false gets segments at fromNode (A side), reverseDirection=true gets segments at toNode (B side)
-              // This correctly handles both physical nodes and virtual nodes used by pedestrian segments
-              const aSideSegs = wmeSDK.DataModel.Segments.getConnectedSegments({ segmentId: id, reverseDirection: true });
-              const bSideSegs = wmeSDK.DataModel.Segments.getConnectedSegments({ segmentId: id, reverseDirection: false });
-              
-              // Build segsToTry: A side first, then B side
-              // Both sides are considered for TIER 1 matching, and the logic prioritizes by altCount
-              // This allows B-side matches with more alt names to be selected over A-side matches with fewer alt names
+            const seg = await wmeSDK.DataModel.Segments.getById({ segmentId: id });
+            if (!seg) return;
+            // Gather connected segments on both ends (reverseDirection=true first, then false;
+            // handles both physical nodes and virtual nodes used by pedestrian segments).
+            const [aSideSegs, bSideSegs] = await Promise.all([
+              wmeSDK.DataModel.Segments.getConnectedSegments({ segmentId: id, reverseDirection: true }),
+              wmeSDK.DataModel.Segments.getConnectedSegments({ segmentId: id, reverseDirection: false }),
+            ]);
+
               let segsToTry = [];
               if (aSideSegs.length > 0) {
                 segsToTry = aSideSegs.map((s) => s.id);
@@ -4448,7 +4715,6 @@
                 segsToTry = segsToTry.concat(bSideSegs.map((s) => s.id));
               }
               
-              // Get selected segment's current names
               const selectedSegStreetId = seg.primaryStreetId;
               const selectedSegAltStreetIds = seg.alternateStreetIds || [];
               let selectedSegStreetName = '';
@@ -4456,7 +4722,7 @@
               
               if (selectedSegStreetId) {
                 try {
-                  const selectedStreet = wmeSDK.DataModel.Streets.getById({ streetId: selectedSegStreetId });
+                const selectedStreet = await wmeSDK.DataModel.Streets.getById({ streetId: selectedSegStreetId });
                   if (selectedStreet && selectedStreet.name) {
                     selectedSegStreetName = selectedStreet.name;
                   }
@@ -4465,32 +4731,32 @@
                 }
               }
               
-              selectedSegAltStreetIds.forEach((altId) => {
+            for (const altId of selectedSegAltStreetIds) {
                 try {
-                  const altStreet = wmeSDK.DataModel.Streets.getById({ streetId: altId });
+                const altStreet = await wmeSDK.DataModel.Streets.getById({ streetId: altId });
                   if (altStreet && altStreet.name) {
                     selectedSegAltNames.push(altStreet.name);
                   }
                 } catch (e) {
                   log(`Error getting selected segment's alternate street: ${e}`);
                 }
-              });
+            }
               
               let found = false;
               log(`[copySegmentName] Starting with ${segsToTry.length} connected segments. Selected primary="${selectedSegStreetName}"`);
               
-              // First pass: Look for TIER 1 matches (primary names match)
-              // Collect all TIER 1 matches, then prioritize those with alt names
               let tier1Matches = [];
-              for (let connectedSegId of segsToTry) {
-                const connectedSeg = wmeSDK.DataModel.Segments.getById({ segmentId: connectedSegId });
+            for (const connectedSegId of segsToTry) {
+              const connectedSeg = await wmeSDK.DataModel.Segments.getById({ segmentId: connectedSegId });
                 if (!connectedSeg) continue;
                 
                 const connectedStreetId = connectedSeg.primaryStreetId;
                 let connectedStreetName = '';
                 
                 try {
-                  const connectedStreet = wmeSDK.DataModel.Streets.getById({ streetId: connectedStreetId });
+                const connectedStreet = connectedStreetId
+                  ? await wmeSDK.DataModel.Streets.getById({ streetId: connectedStreetId })
+                  : null;
                   if (connectedStreet && connectedStreet.name === undefined && connectedStreet.cityId === undefined) {
                     log(`[copySegmentName] Segment ${connectedSegId}: Street not fully loaded, skipping`);
                     continue;
@@ -4503,7 +4769,6 @@
                   continue;
                 }
                 
-                // Check for TIER 1: Primary names match
                 if (selectedSegStreetName !== '' && selectedSegStreetName === connectedStreetName) {
                   const altCount = (connectedSeg.alternateStreetIds || []).length;
                   log(`[copySegmentName] Found TIER 1 match at segment ${connectedSegId}: "${connectedStreetName}" (with ${altCount} alt IDs)`);
@@ -4511,37 +4776,22 @@
                 }
               }
               
-              // Prioritize TIER 1 match with alt names, fall back to any TIER 1 match
               let tier1Match = null;
               if (tier1Matches.length > 0) {
-                // Sort by altCount descending, pick first (highest alt count)
                 tier1Matches.sort((a, b) => b.altCount - a.altCount);
                 tier1Match = tier1Matches[0];
                 log(`[copySegmentName] Selected TIER 1 match: segment ${tier1Match.segId} with ${tier1Match.altCount} alts`);
               }
               
-              // If TIER 1 match found, use it
               if (tier1Match) {
                 const connectedSeg = tier1Match.seg;
-                const connectedStreetId = connectedSeg.primaryStreetId;
                 const connectedAltStreetIds = connectedSeg.alternateStreetIds || [];
-                let connectedStreetName = '';
                 let connectedAltNames = [];
                 
-                try {
-                  const connectedStreet = wmeSDK.DataModel.Streets.getById({ streetId: connectedStreetId });
-                  if (connectedStreet && connectedStreet.name) {
-                    connectedStreetName = connectedStreet.name;
-                  }
-                } catch (e) {
-                  log(`[copySegmentName] Error getting tier1 street: ${e}`);
-                }
-                
-                // Get all alternate names
                 log(`[copySegmentName] Connected segment has ${connectedAltStreetIds.length} alt IDs: ${connectedAltStreetIds.join(', ')}`);
-                connectedAltStreetIds.forEach((altId) => {
+              for (const altId of connectedAltStreetIds) {
                   try {
-                  const altStreet = wmeSDK.DataModel.Streets.getById({ streetId: altId });
+                  const altStreet = await wmeSDK.DataModel.Streets.getById({ streetId: altId });
                     if (altStreet && altStreet.name) {
                       connectedAltNames.push({ name: altStreet.name, id: altId });
                       log(`[copySegmentName] Alt ID ${altId}: "${altStreet.name}"`);
@@ -4551,30 +4801,26 @@
                   } catch (e) {
                     log(`[copySegmentName] Error loading alt ID ${altId}: ${e}`);
                   }
-                });
+              }
                 log(`[copySegmentName] Total alt names found: ${connectedAltNames.length}`);
                 log(`[copySegmentName] Selected segment currently has ${selectedSegAltStreetIds.length} alt IDs: ${selectedSegAltStreetIds.join(', ')}`);
                 log(`[copySegmentName] Selected segment alt names: ${selectedSegAltNames.join(', ')}`);
                 
-                // TIER 1: Primary names match - intelligently merge alt names
                 log(`TIER 1: Primary names match ("${selectedSegStreetName}"). Merging alts.`);
-                const newAltIds = [];
+              const newAltIds = [...selectedSegAltStreetIds];
                 const addedAltNames = [];
                 
-                // Keep existing alt street IDs
-                newAltIds.push(...selectedSegAltStreetIds);
-                
-                // Add missing alt IDs from connected
                 connectedAltStreetIds.forEach((connAltId) => {
-                  const isAlreadyPresent = selectedSegAltStreetIds.includes(connAltId) || 
-                                         selectedSegAltNames.some(altName => {
-                                           const found = connectedAltNames.find(ca => ca.id === connAltId);
-                                           return found && found.name === altName;
+                const isAlreadyPresent =
+                  selectedSegAltStreetIds.includes(connAltId) ||
+                  selectedSegAltNames.some((altName) => {
+                    const foundAlt = connectedAltNames.find((ca) => ca.id === connAltId);
+                    return foundAlt && foundAlt.name === altName;
                                          });
                   
                   if (!isAlreadyPresent) {
                     newAltIds.push(connAltId);
-                    const altName = connectedAltNames.find(ca => ca.id === connAltId);
+                  const altName = connectedAltNames.find((ca) => ca.id === connAltId);
                     if (altName) addedAltNames.push(altName.name);
                     log(`[copySegmentName] Adding missing alt: ID ${connAltId} = "${altName ? altName.name : 'NOT FOUND'}"`);
                   } else {
@@ -4585,19 +4831,19 @@
                 
                 let newPrimaryStreetId = selectedSegStreetId;
                 let newAltStreetIds = newAltIds;
-                const updateMessage = addedAltNames.length > 0 
+              const copyMsg =
+                addedAltNames.length > 0
                   ? `Merged: <b>${selectedSegStreetName}</b> (Added alts: ${addedAltNames.join(', ')})`
                   : `Already has: <b>${selectedSegStreetName}</b> (No new alts to add)`;
                 
-                // Apply the update
                 if (options.setStreetCity) {
-                    const emptyCity = wmeSDK.DataModel.Cities.getAll().find((city) => city.isEmpty) || wmeSDK.DataModel.Cities.addCity({ cityName: '' });
-                  let primaryStreetInEmptyCity = wmeSDK.DataModel.Streets.getStreet({
+                const emptyCity = await getOrCreateEmptyCity();
+                let primaryStreetInEmptyCity = await wmeSDK.DataModel.Streets.getStreet({
                       cityId: emptyCity.id,
                     streetName: selectedSegStreetName || '',
                     });
                   if (!primaryStreetInEmptyCity) {
-                    primaryStreetInEmptyCity = wmeSDK.DataModel.Streets.addStreet({
+                  primaryStreetInEmptyCity = await wmeSDK.DataModel.Streets.addStreet({
                       streetName: selectedSegStreetName || '',
                         cityId: emptyCity.id,
                       });
@@ -4605,36 +4851,36 @@
                   newPrimaryStreetId = primaryStreetInEmptyCity.id;
                   
                   let newAltStreetIdsInEmptyCity = [];
-                  newAltStreetIds.forEach((altId) => {
-                      const altStreet = wmeSDK.DataModel.Streets.getById({ streetId: altId });
+                for (const altId of newAltStreetIds) {
+                  const altStreet = await wmeSDK.DataModel.Streets.getById({ streetId: altId });
                       if (altStreet && altStreet.name) {
-                        let altInEmptyCity = wmeSDK.DataModel.Streets.getStreet({
+                    let altInEmptyCity = await wmeSDK.DataModel.Streets.getStreet({
                           cityId: emptyCity.id,
                         streetName: altStreet.name,
                         });
                         if (!altInEmptyCity) {
-                          altInEmptyCity = wmeSDK.DataModel.Streets.addStreet({
+                      altInEmptyCity = await wmeSDK.DataModel.Streets.addStreet({
                           streetName: altStreet.name,
                             cityId: emptyCity.id,
                           });
                         }
                       newAltStreetIdsInEmptyCity.push(altInEmptyCity.id);
                       }
-                    });
+                }
                   
                   log(`[copySegmentName] Calling updateAddress (setStreetCity=true) with primaryStreetId=${newPrimaryStreetId}, alternateStreetIds=[${newAltStreetIdsInEmptyCity.join(', ')}]`);
-                    wmeSDK.DataModel.Segments.updateAddress({
+                await wmeSDK.DataModel.Segments.updateAddress({
                       segmentId: id,
                     addressData: {
                     primaryStreetId: newPrimaryStreetId,
                     alternateStreetIds: newAltStreetIdsInEmptyCity,
                     },
                   });
-                  pushCityNameAlert(emptyCity.id, alertMessageParts);
+                await pushCityNameAlert(emptyCity.id, alertMessageParts);
                   updatedCityName = true;
                 } else {
                   log(`[copySegmentName] Calling updateAddress with primaryStreetId=${newPrimaryStreetId}, alternateStreetIds=[${newAltStreetIds.join(', ')}]`);
-                  wmeSDK.DataModel.Segments.updateAddress({
+                await wmeSDK.DataModel.Segments.updateAddress({
                     segmentId: id,
                     addressData: {
                     primaryStreetId: newPrimaryStreetId,
@@ -4642,35 +4888,33 @@
                     },
                     });
                   if (connectedSeg.primaryStreetId) {
-                    const connectedPrimaryStreet = wmeSDK.DataModel.Streets.getById({ streetId: connectedSeg.primaryStreetId });
+                  const connectedPrimaryStreet = await wmeSDK.DataModel.Streets.getById({ streetId: connectedSeg.primaryStreetId });
                     if (connectedPrimaryStreet) {
-                      pushCityNameAlert(connectedPrimaryStreet.cityId, alertMessageParts);
+                    await pushCityNameAlert(connectedPrimaryStreet.cityId, alertMessageParts);
                       updatedCityName = true;
                     }
                   }
                 }
                 
-                alertMessageParts.push(`Copied Name: ${updateMessage}`);
+              alertMessageParts.push(`Copied Name: ${copyMsg}`);
                     updatedSegmentName = true;
                 found = true;
               } else {
-                // Second pass: Collect candidates for TIER 3 (selected has no names) or TIER 2 (names differ)
-                // Prioritize by alt count (similar to TIER 1), so segments with more alt names are preferred
                 let tier3Candidates = [];
                 let tier2Candidates = [];
                 
-                for (let connectedSegId of segsToTry) {
-                  const connectedSeg = wmeSDK.DataModel.Segments.getById({ segmentId: connectedSegId });
+              for (const connectedSegId of segsToTry) {
+                const connectedSeg = await wmeSDK.DataModel.Segments.getById({ segmentId: connectedSegId });
                   if (!connectedSeg) continue;
                   
                   const connectedStreetId = connectedSeg.primaryStreetId;
                   const connectedAltStreetIds = connectedSeg.alternateStreetIds || [];
                   let connectedStreetName = '';
                   
-                  // Get connected segment's primary street name
-                  let connectedStreet = null;
                   try {
-                    connectedStreet = wmeSDK.DataModel.Streets.getById({ streetId: connectedStreetId });
+                  const connectedStreet = connectedStreetId
+                    ? await wmeSDK.DataModel.Streets.getById({ streetId: connectedStreetId })
+                    : null;
                     if (connectedStreet && connectedStreet.name === undefined && connectedStreet.cityId === undefined) {
                       log(`[copySegmentName] Segment ${connectedSegId}: Street not fully loaded, skipping`);
                       continue;
@@ -4683,7 +4927,6 @@
                     continue;
                   }
                   
-                  // Skip if connected segment has no names AND no alt street IDs
                   if (!connectedStreetName && connectedAltStreetIds.length === 0) {
                     log(`[copySegmentName] Segment ${connectedSegId}: No primary name and no alt IDs, skipping`);
                     continue;
@@ -4691,33 +4934,26 @@
                   
                   const altCount = connectedAltStreetIds.length;
                   
-                  // Classify as TIER 3 or TIER 2 candidate
                   if (selectedSegStreetName === '' && selectedSegAltNames.length === 0) {
-                    // TIER 3: Selected has no names
                     tier3Candidates.push({ segId: connectedSegId, seg: connectedSeg, altCount, streetName: connectedStreetName });
                     log(`[copySegmentName] TIER 3 candidate: segment ${connectedSegId} with ${altCount} alts`);
                   } else {
-                    // TIER 2: Names differ
                     tier2Candidates.push({ segId: connectedSegId, seg: connectedSeg, altCount, streetName: connectedStreetName });
                     log(`[copySegmentName] TIER 2 candidate: segment ${connectedSegId} with ${altCount} alts`);
                   }
                 }
                 
-                // Prioritize by alt count
                 let selectedCandidate = null;
                 if (tier3Candidates.length > 0) {
-                  // TIER 3: Sort by alt count descending, pick the one with most alts
                   tier3Candidates.sort((a, b) => b.altCount - a.altCount);
                   selectedCandidate = tier3Candidates[0];
                   log(`[copySegmentName] Selected TIER 3 candidate: segment ${selectedCandidate.segId} with ${selectedCandidate.altCount} alts`);
                 } else if (tier2Candidates.length > 0) {
-                  // TIER 2: Sort by alt count descending, pick the one with most alts
                   tier2Candidates.sort((a, b) => b.altCount - a.altCount);
                   selectedCandidate = tier2Candidates[0];
                   log(`[copySegmentName] Selected TIER 2 candidate: segment ${selectedCandidate.segId} with ${selectedCandidate.altCount} alts`);
                 }
                 
-                // Process the selected candidate
                 if (selectedCandidate) {
                   const connectedSeg = selectedCandidate.seg;
                   const connectedSegId = selectedCandidate.segId;
@@ -4725,11 +4961,10 @@
                   const connectedAltStreetIds = connectedSeg.alternateStreetIds || [];
                   let connectedAltNames = [];
                   
-                  // Get connected segment's alternate street names
                   log(`[copySegmentName] Connected segment ${connectedSegId} has ${connectedAltStreetIds.length} alt street IDs: ${connectedAltStreetIds.join(', ')}`);
-                  connectedAltStreetIds.forEach((altId) => {
+                for (const altId of connectedAltStreetIds) {
                     try {
-                      const altStreet = wmeSDK.DataModel.Streets.getById({ streetId: altId });
+                    const altStreet = await wmeSDK.DataModel.Streets.getById({ streetId: altId });
                       if (altStreet && altStreet.name) {
                         connectedAltNames.push({ name: altStreet.name, id: altId });
                         log(`[copySegmentName] Alt ID ${altId}: "${altStreet.name}"`);
@@ -4739,84 +4974,65 @@
                     } catch (e) {
                       log(`[copySegmentName] Alt ID ${altId}: Error loading - ${e}`);
                     }
-                  });
+                }
                   log(`[copySegmentName] Successfully loaded names for ${connectedAltNames.length}/${connectedAltStreetIds.length} alt IDs`);
                   
-                  let newPrimaryStreetId = selectedSegStreetId;
-                  let newAltStreetIds = [...selectedSegAltStreetIds];
-                  let updateMessage = '';
-                  
-                  if (selectedSegStreetName === '' && selectedSegAltNames.length === 0) {
-                    // TIER 3: Selected segment has NO names - copy everything from connected
-                    log(`TIER 3: Selected has no names. Copying from segment ${connectedSegId}: "${selectedCandidate.streetName}" with ${connectedAltStreetIds.length} alt IDs`);
-                    newPrimaryStreetId = connectedStreetId;
-                    newAltStreetIds = connectedAltStreetIds;
-                    const altSummary = connectedAltNames.length > 0 
-                      ? `(Alts: ${connectedAltNames.map(a => a.name).join(', ')})`
+                let newPrimaryStreetId = connectedStreetId;
+                let newAltStreetIds = connectedAltStreetIds;
+                const altSummary =
+                  connectedAltNames.length > 0
+                    ? `(Alts: ${connectedAltNames.map((a) => a.name).join(', ')})`
                       : connectedAltStreetIds.length > 0 
                       ? `(${connectedAltStreetIds.length} alt IDs: ${connectedAltStreetIds.join(', ')})`
                       : '';
-                    updateMessage = `Copied: <b>${selectedCandidate.streetName}</b> ${altSummary}`;
-                  } else {
-                    // TIER 2: Primary names differ - replace and copy all alts
-                    log(`TIER 2: Primary names differ. Selected="${selectedSegStreetName}", Connected="${selectedCandidate.streetName}". Using connected with ${connectedAltStreetIds.length} alt IDs`);
-                    newPrimaryStreetId = connectedStreetId;
-                    newAltStreetIds = connectedAltStreetIds;
-                    const altSummary = connectedAltNames.length > 0 
-                      ? `(Alts: ${connectedAltNames.map(a => a.name).join(', ')})`
-                      : connectedAltStreetIds.length > 0 
-                      ? `(${connectedAltStreetIds.length} alt IDs: ${connectedAltStreetIds.join(', ')})`
-                      : '';
-                    updateMessage = `Replaced: <b>${selectedCandidate.streetName}</b> ${altSummary}`;
-                  }
-                  
-                  // Apply the address update
+                const copyMsg =
+                  selectedSegStreetName === '' && selectedSegAltNames.length === 0
+                    ? `Copied: <b>${selectedCandidate.streetName}</b> ${altSummary}`
+                    : `Replaced: <b>${selectedCandidate.streetName}</b> ${altSummary}`;
+
                   if (options.setStreetCity) {
-                    const emptyCity = wmeSDK.DataModel.Cities.getAll().find((city) => city.isEmpty) || wmeSDK.DataModel.Cities.addCity({ cityName: '' });
-                    
-                    // Create/find street for primary in empty city
-                    let primaryStreetInEmptyCity = wmeSDK.DataModel.Streets.getStreet({
+                  const emptyCity = await getOrCreateEmptyCity();
+                  let primaryStreetInEmptyCity = await wmeSDK.DataModel.Streets.getStreet({
                       cityId: emptyCity.id,
                       streetName: selectedCandidate.streetName || '',
                     });
                     if (!primaryStreetInEmptyCity) {
-                      primaryStreetInEmptyCity = wmeSDK.DataModel.Streets.addStreet({
+                    primaryStreetInEmptyCity = await wmeSDK.DataModel.Streets.addStreet({
                         streetName: selectedCandidate.streetName || '',
                         cityId: emptyCity.id,
                       });
                     }
                     newPrimaryStreetId = primaryStreetInEmptyCity.id;
                     
-                    // Create/find streets for alts in empty city
                     let newAltStreetIdsInEmptyCity = [];
-                    newAltStreetIds.forEach((altId) => {
-                      const altStreet = wmeSDK.DataModel.Streets.getById({ streetId: altId });
+                  for (const altId of newAltStreetIds) {
+                    const altStreet = await wmeSDK.DataModel.Streets.getById({ streetId: altId });
                       if (altStreet && altStreet.name) {
-                        let altInEmptyCity = wmeSDK.DataModel.Streets.getStreet({
+                      let altInEmptyCity = await wmeSDK.DataModel.Streets.getStreet({
                           cityId: emptyCity.id,
                           streetName: altStreet.name,
                         });
                         if (!altInEmptyCity) {
-                          altInEmptyCity = wmeSDK.DataModel.Streets.addStreet({
+                        altInEmptyCity = await wmeSDK.DataModel.Streets.addStreet({
                             streetName: altStreet.name,
                             cityId: emptyCity.id,
                           });
                         }
                         newAltStreetIdsInEmptyCity.push(altInEmptyCity.id);
                       }
-                    });
+                  }
                     
-                    wmeSDK.DataModel.Segments.updateAddress({
+                  await wmeSDK.DataModel.Segments.updateAddress({
                       segmentId: id,
                       addressData: {
                       primaryStreetId: newPrimaryStreetId,
                       alternateStreetIds: newAltStreetIdsInEmptyCity,
                       },
                     });
-                    pushCityNameAlert(emptyCity.id, alertMessageParts);
+                  await pushCityNameAlert(emptyCity.id, alertMessageParts);
                     updatedCityName = true;
                   } else {
-                    wmeSDK.DataModel.Segments.updateAddress({
+                  await wmeSDK.DataModel.Segments.updateAddress({
                       segmentId: id,
                       addressData: {
                       primaryStreetId: newPrimaryStreetId,
@@ -4824,15 +5040,15 @@
                       },
                     });
                     if (connectedSeg.primaryStreetId) {
-                      const connectedPrimaryStreet = wmeSDK.DataModel.Streets.getById({ streetId: connectedSeg.primaryStreetId });
+                    const connectedPrimaryStreet = await wmeSDK.DataModel.Streets.getById({ streetId: connectedSeg.primaryStreetId });
                       if (connectedPrimaryStreet) {
-                        pushCityNameAlert(connectedPrimaryStreet.cityId, alertMessageParts);
+                      await pushCityNameAlert(connectedPrimaryStreet.cityId, alertMessageParts);
                     updatedCityName = true;
                   }
                     }
                   }
                   
-                  alertMessageParts.push(`Copied Name: ${updateMessage}`);
+                alertMessageParts.push(`Copied Name: ${copyMsg}`);
                   updatedSegmentName = true;
                   found = true;
                 }
@@ -4846,71 +5062,60 @@
               console.error('Error copying segment name:', error);
             }
           }
-        }, 100)
-      ); // Run early in the update chain
-   // Enable U-Turn logic: Only allow if not already allowed
+      });
+
    // Enable U-Turn if option is checked
-    updatePromises.push(
-      delayedUpdate(() => {
-        // Skip U-turn updates for pedestrian type segments (non-routable)
-        const seg = wmeSDK.DataModel.Segments.getById({ segmentId: id });
-        if (seg && isNonDrivableType(seg.roadType)) {
+      await runPhase(async () => {
+        const seg = await wmeSDK.DataModel.Segments.getById({ segmentId: id });
+        if (seg && (seg.isDrivable === false || isNonDrivableType(seg.roadType))) {
           log(`[EZRoad] Skipping U-turn update for Non-Drivable segment (roadType: ${seg.roadType})`);
           return;
         }
         
         if (options.enableUTurn) {
-          let sideAResult = null;
-          let sideBResult = null;
-
-          function switchSegmentUturnHybrid(direction = 'A') {
-            // Use W Model with SDK-obtained Node ID (bypasses broken segment.getFromNode/getToNode)
-            // W model is the reliable method for turn updates.
-            //
-            // NOTE: Uses deprecated WazeActionSetTurn instead of SDK.DataModel.Turns.updateTurn
-            // because the SDK method rejects the encoded turnId format (SDK limitation/bug).
-            // Will switch to SDK once that issue is resolved.
-            
+          async function switchSegmentUturnHybrid(direction = 'A') {
             if (typeof W === 'undefined' || !W.model || !W.model.getTurnGraph || !W.model.actionManager) {
               return 'failed';
             }
 
               try {
-              // Ensure WazeActionSetTurn is loaded using shared helper
               if (!ensureWazeActionSetTurnLoaded()) {
                 return 'failed';
                 }
 
-                const seg = W.model.segments.getObjectById(id);
-              if (!seg || seg.isOneWay()) {
+              if (!(await isTwoWaySegmentForUturn(id))) {
                 return 'skipped';
               }
               
-              // Get node ID from SDK (this works reliably)
-              const sdkSeg = wmeSDK.DataModel.Segments.getById({ segmentId: id });
+              const sdkSeg = await wmeSDK.DataModel.Segments.getById({ segmentId: id });
               if (!sdkSeg) {
                 return 'failed';
               }
               
               const nodeId = direction === 'A' ? sdkSeg.fromNodeId : sdkSeg.toNodeId;
-              
-              // Retrieve W model node using SDK node ID (avoids segment.getFromNode/getToNode failures)
-              const wNode = W.model.nodes.getObjectById(nodeId);
-              if (!wNode) {
+              if (!nodeId) {
                 return 'failed';
               }
                 
-                // Check current state
-              if (seg.isTurnAllowed(seg, wNode)) {
+              if (!(await wmeSDK.DataModel.Turns.canEditTurnsThroughNode({ nodeId }))) {
+                return 'skipped';
+              }
+
+              if (await wmeSDK.DataModel.Turns.isTurnAllowed({ fromSegmentId: id, nodeId, toSegmentId: id })) {
                   return 'already';
                 }
 
-              const turn = W.model.getTurnGraph().getTurnThroughNode(wNode, seg, seg);
+              const wSeg = W.model.segments.getObjectById(id);
+              const wNode = W.model.nodes.getObjectById(nodeId);
+              if (!wSeg || !wNode) {
+                return 'failed';
+              }
+
+              const turn = W.model.getTurnGraph().getTurnThroughNode(wNode, wSeg, wSeg);
               if (!turn) {
                 return 'failed';
               }
 
-              // Enable the turn
                 W.model.actionManager.add(
                   new WazeActionSetTurn(
                     W.model.getTurnGraph(),
@@ -4925,20 +5130,13 @@
           }
 
           try {
-            sideAResult = switchSegmentUturnHybrid('A');
-            sideBResult = switchSegmentUturnHybrid('B');
+            const sideAResult = await switchSegmentUturnHybrid('A');
+            const sideBResult = await switchSegmentUturnHybrid('B');
 
-            // Handle alert messaging based on results
             if (sideAResult === 'enabled' || sideBResult === 'enabled') {
-              // At least one side was newly enabled
               alertMessageParts.push(`U-Turn: <b>Allowed</b>`);
               updatedUTurn = true;
-            } else if (sideAResult === 'already' && sideBResult === 'already') {
-              // Both sides were already enabled
-              alertMessageParts.push(`U-Turn: <b>Already Enabled</b>`);
-              updatedUTurn = true; // Mark as updated so it shows in the combined alert
             } else if (sideAResult === 'already' || sideBResult === 'already') {
-              // One side already enabled, the other failed/skipped
               alertMessageParts.push(`U-Turn: <b>Already Enabled</b>`);
               updatedUTurn = true;
             }
@@ -4946,39 +5144,35 @@
             console.error('Error switching U-turn:', error);
           }
         }
-      }, 450)
-    );
     });
+    } // end for (const origId of selection.ids)
 
-    // If waiting for async confirmation, exit early - don't process any updates
     if (waitingForConfirmation) {
       log('[EZRoad] Waiting for user confirmation, exiting handleUpdate');
       return;
     }
 
-    Promise.all(updatePromises).then(() => {
-      // Update U-turn panel if a node is currently selected
       try {
-        updateUTurnPanel();
+      await updateUTurnPanel();
       } catch (e) {
         log(`[EZRoad] Error updating U-turn panel: ${e.message}`);
       }
       
-      // Always push city name alert if not already set by other actions
-      selection.ids.forEach((id) => {
+    const finalIds = processedSegmentIds.length > 0 ? processedSegmentIds : selection.ids;
+    for (const id of finalIds) {
         if (!alertMessageParts.some((part) => part.startsWith('City Name'))) {
-          const seg = wmeSDK.DataModel.Segments.getById({ segmentId: id });
+        const seg = await wmeSDK.DataModel.Segments.getById({ segmentId: id });
           if (seg && seg.primaryStreetId) {
-            const street = wmeSDK.DataModel.Streets.getById({
+          const street = await wmeSDK.DataModel.Streets.getById({
               streetId: seg.primaryStreetId,
             });
             if (street) {
-              pushCityNameAlert(street.cityId, alertMessageParts);
+            await pushCityNameAlert(street.cityId, alertMessageParts);
               updatedCityName = true;
             }
           }
         }
-      });
+    }
 
       const showAlert = () => {
         const updatedFeatures = [];
@@ -4999,24 +5193,19 @@
         }
       };
 
-      // Autosave - DELAYED AUTOSAVE
-      if (options.autosave) {
-        setTimeout(() => {
-          log(`[${scriptName}] Delayed Autosave starting...`);
-          wmeSDK.Editing.save().then(() => {
-            log(`[${scriptName}] Delayed Autosave completed.`);
+    if (options.autosave && !_autoApplyInProgress) {
+      await safeAutosave('Quick Update');
+    }
             showAlert();
-          });
-        }, 600); // 1000ms (1 second) delay before autosave
-      } else {
-        showAlert();
-      }
 
       // Refresh UI with updated status by reselecting the segments
-      if (selection && selection.ids && selection.ids.length > 0) {
-        wmeSDK.Editing.setSelection({ selection: { ids: selection.ids, objectType: 'segment' } });
+    if (finalIds && finalIds.length > 0) {
+      try {
+        await wmeSDK.Editing.setSelection({ selection: { ids: finalIds, objectType: 'segment' } });
+      } catch (e) {
+        log(`Reselect after update skipped: ${e.message || e}`);
       }
-    });
+    }
   };
 
   const constructSettings = () => {
@@ -5102,6 +5291,12 @@
         tooltip: 'Automatically saves after updating segments.',
       },
       {
+        id: 'autoApplyToNewSegments',
+        text: 'Auto-apply to new segments',
+        key: 'autoApplyToNewSegments',
+        tooltip: 'When enabled, any newly created segment is automatically updated using the currently active options (same logic as Quick Update Segment). Autosave is not performed for auto-applied updates.',
+      },
+      {
         id: 'unpaved',
         text: 'Set as Unpaved (Uncheck for Paved)',
         key: 'unpaved',
@@ -5123,7 +5318,7 @@
         id: 'enableUTurn',
         text: 'Enable U-Turn',
         key: 'enableUTurn',
-        tooltip: 'Enables U-turn for the selected segment when Quick Update is triggered. Works for both one-way and two-way segments and add U-turns at both ends.',
+        tooltip: 'Enables U-turns at both ends of the selected two-way segment(s) when Quick Update is triggered (one-way segments are skipped).',
       },
       {
         id: 'copySegmentName',
@@ -5170,26 +5365,24 @@
       },
     ];
 
-    // Helper function to create radio buttons
+    // Helper function to create road type rows
     const createRadioButton = (roadType) => {
       const id = `road-${roadType.id}`;
       const isChecked = localOptions.roadType === roadType.value;
-      const lockSetting = localOptions.locks.find((l) => l.id === roadType.id) || { id: roadType.id, lock: 1 };
+      const lockSetting = localOptions.locks.find((l) => l.id === roadType.id) || { id: roadType.id, lock: '1' };
       const speedSetting = localOptions.speeds.find((s) => s.id === roadType.id) || { id: roadType.id, speed: 40 };
 
-      const div = $(`<div class="ezroadsmod-option">
-            <div class="ezroadsmod-radio-container">
+      const div = $(`<div class="wme-ez-road-row">
                 <input type="radio" id="${id}" name="defaultRoad" data-road-value="${roadType.value}" ${isChecked ? 'checked' : ''}>
-                <label for="${id}">${roadTypeName(roadType)}</label>
-                <select id="lock-level-${roadType.id}" class="road-lock-level" data-road-id="${roadType.id}" ${!localOptions.setLock ? 'disabled' : ''}>
+            <label class="wme-ez-road-label" for="${id}">${roadTypeName(roadType)}</label>
+            <select id="lock-level-${roadType.id}" class="road-lock-level wme-ez-select" data-road-id="${roadType.id}" ${!localOptions.setLock ? 'disabled' : ''}>
                     ${locks.map((lock) => `<option value="${lock.value}" ${lockSetting.lock === lock.value ? 'selected' : ''}>${lock.value === 'HRCS' ? 'HRCS' : 'L' + lock.value}</option>`).join('')}
                 </select>
-                <input type="number" id="speed-${roadType.id}" class="road-speed" data-road-id="${roadType.id}"
+            <input type="number" id="speed-${roadType.id}" class="road-speed wme-ez-num" data-road-id="${roadType.id}"
                        value="${speedSetting.speed}" min="-1" ${!localOptions.updateSpeed ? 'disabled' : ''}>
-            </div>
         </div>`);
 
-      div.find('input[type="radio"]').on('click', () => {
+      div.find('input[type="radio"]').on('change', () => {
         update('roadType', roadType.value);
         currentRoadType = roadType.value;
       });
@@ -5199,9 +5392,7 @@
       });
 
       div.find('input.road-speed').on('change', function () {
-        // Get the value as a number
         const speedValue = parseInt($(this).val(), 10);
-        // If it's not a number, reset to 0
         if (isNaN(speedValue)) {
           $(this).val(0);
           updateSpeed(roadType.id, 0);
@@ -5213,31 +5404,43 @@
       return div;
     };
 
-    // Helper function to create checkboxes
-    const createCheckbox = (option) => {
+    // Helper function to create leaf checkbox rows (binds 'change' on <input> only — never double-fires on label click)
+    const createCheckbox = (option, onStateChanged) => {
       const isChecked = localOptions[option.key];
-      const otherClass = option.key !== 'autosave' && option.key !== 'copySegmentAttributes' && option.key !== 'showSegmentLength' && option.key !== 'checkGeometryIssues' && option.key !== 'validateNodeConnection' && option.key !== 'restrictExceptMotorbike' && option.key !== 'updateLanes' ? 'ezroadsmod-other-checkbox' : '';
+      const otherClass =
+        option.key !== 'autosave' &&
+        option.key !== 'copySegmentAttributes' &&
+        option.key !== 'showSegmentLength' &&
+        option.key !== 'checkGeometryIssues' &&
+        option.key !== 'validateNodeConnection' &&
+        option.key !== 'restrictExceptMotorbike' &&
+        option.key !== 'updateLanes' &&
+        option.key !== 'autoApplyToNewSegments'
+          ? 'ezroadsmod-other-checkbox'
+          : '';
       const attrClass = option.key === 'copySegmentAttributes' ? 'ezroadsmod-attr-checkbox' : '';
 
-      const div = $(`<div class="ezroadsmod-option">
-    <input type="checkbox" id="${option.id}" name="${option.id}" class="${otherClass} ${attrClass}" ${isChecked ? 'checked' : ''} title="${option.tooltip || ''}">
-    <label for="${option.id}" title="${option.tooltip || ''}">${option.text}</label>
+      const div = $(`<div class="wme-layer-row">
+        <input type="checkbox" id="${option.id}" name="${option.id}" class="wme-checkbox ${otherClass} ${attrClass}" ${isChecked ? 'checked' : ''} title="${option.tooltip || ''}">
+        <label class="wme-layer-label" for="${option.id}" title="${option.tooltip || ''}">${option.text}</label>
   </div>`);
-      div.on('click', () => {
+
+      div.find('input[type="checkbox"]').on('change', function () {
+        const checked = $(this).prop('checked');
+
         // Mutually exclusive logic for setStreet and copySegmentName
-        if (option.key === 'setStreet' && $(`#${option.id}`).prop('checked')) {
+        if (option.key === 'setStreet' && checked) {
           $('#copySegmentName').prop('checked', false);
           update('copySegmentName', false);
         }
-        if (option.key === 'copySegmentName' && $(`#${option.id}`).prop('checked')) {
+        if (option.key === 'copySegmentName' && checked) {
           $('#setStreet').prop('checked', false);
           update('setStreet', false);
         }
 
         // Mutual exclusion logic for copySegmentAttributes and other checkboxes
         if (option.key === 'copySegmentAttributes') {
-          if ($(`#${option.id}`).prop('checked')) {
-            // Uncheck all other checkboxes except autosave
+          if (checked) {
             $('.ezroadsmod-other-checkbox').each(function () {
               $(this).prop('checked', false);
               const key = $(this).attr('id');
@@ -5247,84 +5450,477 @@
           } else {
             update('copySegmentAttributes', false);
           }
-        } else if (option.key !== 'autosave' && option.key !== 'showSegmentLength' && option.key !== 'checkGeometryIssues' && option.key !== 'validateNodeConnection' && option.key !== 'restrictExceptMotorbike' && option.key !== 'updateLanes') {
-          // If any other checkbox (except autosave, showSegmentLength, checkGeometryIssues, validateNodeConnection, restrictExceptMotorbike, updateLanes) is checked, uncheck copySegmentAttributes
-          if ($(`#${option.id}`).prop('checked')) {
+        } else if (
+          option.key !== 'autosave' &&
+          option.key !== 'showSegmentLength' &&
+          option.key !== 'checkGeometryIssues' &&
+          option.key !== 'validateNodeConnection' &&
+          option.key !== 'restrictExceptMotorbike' &&
+          option.key !== 'updateLanes' &&
+          option.key !== 'autoApplyToNewSegments'
+        ) {
+          if (checked) {
             $('#copySegmentAttributes').prop('checked', false);
             update('copySegmentAttributes', false);
           }
-          update(option.key, $(`#${option.id}`).prop('checked'));
+          update(option.key, checked);
         } else {
-          // Autosave, showSegmentLength, checkGeometryIssues, validateNodeConnection, restrictExceptMotorbike, or updateLanes
-          update(option.key, $(`#${option.id}`).prop('checked'));
+          update(option.key, checked);
         }
 
-        // Handle Segment Length / Geometry Check / Segment Connection toggle
+        if (option.key === 'setLock') {
+          $('.road-lock-level').prop('disabled', !checked);
+        }
+        if (option.key === 'updateSpeed') {
+          $('.road-speed').prop('disabled', !checked);
+          log('Speed update option changed to: ' + checked);
+        }
+
         if (option.key === 'showSegmentLength' || option.key === 'checkGeometryIssues' || option.key === 'validateNodeConnection' || option.key === 'copySegmentAttributes') {
           handleSegmentLengthToggle();
         }
+
+        if (typeof onStateChanged === 'function') {
+          onStateChanged();
+        }
       });
+
       return div;
     };
 
-    // -- Set up the tab for the script
-    wmeSDK.Sidebar.registerScriptTab().then(({ tabLabel, tabPane }) => {
-      tabLabel.innerText = 'EZRoads Mod';
-      tabLabel.title = 'Easily Update Roads';
+    // Inject unified, theme-aware styles once into document.head (id-guarded)
+    const injectEZPanelStyles = () => {
+      if (document.getElementById('wme-ez-panel-styles')) return;
+      const styleEl = document.createElement('style');
+      styleEl.id = 'wme-ez-panel-styles';
+      styleEl.textContent = `
+        /* Panel root */
+        .wme-script-panel.wme-ez-panel {
+                box-sizing: border-box;
+          padding: 4px;
+          font-family: inherit;
+          font-size: 11px;
+          line-height: 1.45;
+          color: var(--content_default, #333);
+            }
+        .wme-script-panel.wme-ez-panel *,
+        .wme-script-panel.wme-ez-panel *::before,
+        .wme-script-panel.wme-ez-panel *::after {
+                box-sizing: border-box;
+            }
 
-      // Setup base styles
-      const styles = $(`<style>
-            #ezroadsmod-settings {
-                padding-right: 10px;
-                box-sizing: border-box;
-            }
-            #ezroadsmod-settings * {
-                box-sizing: border-box;
-            }
-            #ezroadsmod-settings h2, #ezroadsmod-settings h5 {
-                margin-top: 0;
-                margin-bottom: 10px;
-            }
-            .ezroadsmod-section {
-                margin-bottom: 15px;
-            }
-            .ezroadsmod-option {
+        /* House crimson header */
+        .wme-ez-panel .wme-header {
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          gap: 6px;
+          padding: 7px 9px;
+          margin-bottom: 6px;
+          border-radius: 6px;
+          background: linear-gradient(135deg, #DC143C 0%, #7d0b22 100%);
+          color: #fff;
+        }
+        .wme-ez-panel .wme-header-title {
+          flex: 1 1 auto;
+          min-width: 0;
+          font-size: 12px;
+          font-weight: 700;
+          letter-spacing: .3px;
+          color: #fff;
+          text-decoration: none;
+          overflow: hidden;
+          text-overflow: ellipsis;
+          white-space: nowrap;
+        }
+        .wme-ez-panel .wme-header-title:hover {
+          text-decoration: underline;
+          color: #fff;
+        }
+        .wme-ez-panel .wme-header-version {
+          flex: none;
+          font-size: 9px;
+          font-weight: 500;
+          color: rgba(255, 255, 255, .9);
+        }
+
+        /* Compact keybind hint strip */
+        .wme-ez-panel .wme-ez-keybind-bar {
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          gap: 6px;
+          padding: 4px 8px;
                 margin-bottom: 8px;
-            }
-            .ezroadsmod-radio-container {
+          border: 1px solid var(--hairline, #dadce0);
+          border-left: 3px solid #29B6F6;
+          border-radius: 5px;
+          background: var(--surface_default, #f8f9fa);
+          font-size: 10px;
+          color: var(--content_p2, #5f6368);
+        }
+        .wme-ez-panel .wme-ez-keybind-bar kbd {
+          padding: 1px 5px;
+          border: 1px solid var(--hairline, #dadce0);
+          border-radius: 3px;
+          background: var(--background_default, #fff);
+          color: var(--content_p1, #202124);
+          font-size: 10px;
+          font-weight: 600;
+        }
+
+        /* Multi-tab navigation bar (Mode B) */
+        .wme-ez-panel .wme-tabs {
+          display: flex;
+          gap: 4px;
+          margin: 0 0 8px;
+          padding: 3px;
+          border: 1px solid var(--hairline, #dadce0);
+          border-radius: 8px;
+          background: var(--background_default, #fff);
+        }
+        .wme-ez-panel .wme-tabs > button.wme-tab {
+          flex: 1 1 0;
+          min-width: 0;
+          box-sizing: border-box;
+          padding: 6px 4px;
+          border: none;
+          border-radius: 6px;
+          background: transparent;
+          color: var(--content_p1, #202124);
+          font-family: inherit;
+          font-size: 10px;
+          font-weight: 700;
+          letter-spacing: .4px;
+          text-transform: uppercase;
+          line-height: 1.2;
+          white-space: nowrap;
+          overflow: hidden;
+          text-overflow: ellipsis;
+          cursor: pointer;
+          appearance: none;
+          -webkit-appearance: none;
+          transition: background-color .15s, color .15s;
+        }
+        .wme-ez-panel .wme-tabs > button.wme-tab:hover {
+          background: var(--surface_default, #f8f9fa);
+        }
+        .wme-ez-panel .wme-tabs > button.wme-tab:focus-visible {
+          outline: 2px solid var(--primary, #0073e6);
+          outline-offset: 1px;
+        }
+        .wme-ez-panel .wme-tabs > button.wme-tab.wme-tab-active {
+          background: var(--primary, #0073e6);
+          color: var(--on_primary, #fff);
+        }
+        .wme-ez-panel .wme-tab-pane[hidden] {
+          display: none;
+        }
+
+        /* Cards & collapsible headers with cyan accent bar */
+        .wme-ez-panel .wme-card {
+          padding: 6px 8px;
+          margin-bottom: 6px;
+          border: 1px solid var(--hairline, #dadce0);
+          border-radius: 6px;
+          background: var(--background_default, #fff);
+        }
+        .wme-ez-panel .wme-card-header {
                 display: flex;
                 align-items: center;
-            }
-            .ezroadsmod-radio-container input[type="radio"] {
-                margin-right: 5px;
-            }
-            .ezroadsmod-radio-container label {
-                flex: 1;
-                margin-right: 10px;
-                text-align: left;
-            }
-            .ezroadsmod-radio-container select {
-                width: 80px;
-                margin-left: auto;
-                margin-right: 5px;
-            }
-            .ezroadsmod-radio-container input.road-speed {
-                width: 50px;
-                margin-right: 5px;
-            }
-            .ezroadsmod-reset-button {
-                margin-top: 20px;
-                padding: 8px 12px;
-                background-color: #f44336;
-                color: white;
-                border: none;
+          gap: 6px;
+          padding: 4px 6px;
+          margin: -2px -2px 6px;
+          border-radius: 4px;
+          border-left: 3px solid #29B6F6;
+          background: var(--surface_default, #f8f9fa);
+          user-select: none;
+        }
+        .wme-ez-panel .wme-card-collapsible > .wme-card-header {
+          cursor: pointer;
+        }
+        .wme-ez-panel .wme-card-collapsible > .wme-card-header:hover .wme-card-title {
+          text-decoration: underline;
+        }
+        .wme-ez-panel .wme-card-header:focus-visible {
+          outline: 2px solid var(--primary, #0073e6);
+          outline-offset: 2px;
+          border-radius: 3px;
+        }
+        .wme-ez-panel .wme-card-title {
+          flex: 1 1 auto;
+          min-width: 0;
+          font-size: 10px;
+          font-weight: 700;
+          letter-spacing: .5px;
+          text-transform: uppercase;
+          color: var(--content_p1, #202124);
+          overflow: hidden;
+          text-overflow: ellipsis;
+          white-space: nowrap;
+        }
+        .wme-ez-panel .wme-card-count {
+          flex: none;
+          font-size: 9px;
+          font-weight: 600;
+          color: var(--content_p2, #5f6368);
+        }
+        .wme-ez-panel .wme-caret {
+          flex: none;
+          width: 10px;
+          text-align: center;
+          font-size: 10px;
+          line-height: 1;
+          color: #29B6F6;
+        }
+        .wme-ez-panel .wme-card-collapsed > .wme-card-header {
+          margin-bottom: -2px;
+        }
+        .wme-ez-panel .wme-card-collapsed > .wme-card-body {
+          display: none;
+        }
+
+        /* Road Type table rows */
+        .wme-ez-panel .wme-ez-road-head {
+          display: flex;
+          align-items: center;
+          gap: 4px;
+          padding: 0 2px 4px;
+          margin-bottom: 4px;
+          border-bottom: 1px solid var(--hairline, #dadce0);
+          font-size: 9px;
+          font-weight: 700;
+          letter-spacing: .4px;
+          text-transform: uppercase;
+          color: var(--content_p2, #5f6368);
+        }
+        .wme-ez-panel .wme-ez-road-row {
+          display: flex;
+          align-items: center;
+          gap: 6px;
+          padding: 2px 3px;
+          margin-bottom: 2px;
                 border-radius: 4px;
+        }
+        .wme-ez-panel .wme-ez-road-row:hover {
+          background: var(--surface_default, #f8f9fa);
+        }
+        .wme-ez-panel .wme-ez-road-row > input[type="radio"] {
+          flex: 0 0 auto;
+          width: 14px !important;
+          height: 14px !important;
+          min-width: 14px;
+          margin: 0 !important;
+          padding: 0 !important;
                 cursor: pointer;
-                font-weight: bold;
-            }
-            .ezroadsmod-reset-button:hover {
-                background-color: #d32f2f;
-            }
+          accent-color: var(--primary, #0073e6);
+        }
+        .wme-ez-panel .wme-ez-road-label {
+          flex: 1 1 auto;
+          min-width: 0;
+          margin: 0;
+          font-size: 10.5px;
+          color: var(--content_p1, #202124);
+          cursor: pointer;
+          user-select: none;
+          overflow: hidden;
+          text-overflow: ellipsis;
+          white-space: nowrap;
+        }
+        .wme-ez-panel select.wme-ez-select,
+        .wme-ez-panel input.wme-ez-num,
+        .wme-ez-panel input.wme-ez-input {
+          height: 22px;
+          padding: 1px 4px;
+          border: 1px solid var(--hairline, #dadce0);
+          border-radius: 4px;
+          background: var(--surface_default, #f8f9fa);
+          color: var(--content_p1, #202124);
+          font-family: inherit;
+          font-size: 10px;
+          line-height: 1.2;
+        }
+        .wme-ez-panel select.wme-ez-select {
+          width: 66px;
+          flex: none;
+        }
+        .wme-ez-panel input.wme-ez-num {
+          width: 48px;
+          flex: none;
+          text-align: center;
+        }
+        .wme-ez-panel input.wme-ez-input {
+          width: 100%;
+          height: 26px;
+          padding: 3px 6px;
+          font-size: 10.5px;
+        }
+        .wme-ez-panel select.wme-ez-select:disabled,
+        .wme-ez-panel input.wme-ez-num:disabled {
+          opacity: .45;
+          cursor: not-allowed;
+        }
+
+        /* Leaf checkbox rows */
+        .wme-ez-panel .wme-layer-row {
+          display: flex;
+          align-items: center;
+          gap: 8px;
+          min-height: 20px;
+          margin: 0 0 3px;
+          padding: 2px 3px;
+          border-radius: 3px;
+        }
+        .wme-ez-panel .wme-layer-row:hover {
+          background: var(--surface_default, #f8f9fa);
+        }
+        .wme-ez-panel .wme-layer-row:last-child {
+          margin-bottom: 0;
+        }
+        .wme-ez-panel .wme-layer-row > input.wme-checkbox {
+          flex: 0 0 auto;
+          box-sizing: border-box;
+          width: 14px !important;
+          height: 14px !important;
+          min-width: 14px;
+          margin: 0 !important;
+          padding: 0 !important;
+          cursor: pointer;
+          accent-color: var(--primary, #0073e6);
+        }
+        .wme-ez-panel .wme-layer-label {
+          flex: 1 1 auto;
+          min-width: 0;
+          margin: 0;
+          font-size: 10.5px;
+          line-height: 1.3;
+          color: var(--content_p1, #202124);
+          cursor: pointer;
+          user-select: none;
+        }
+
+        /* Sub-option indented numeric row */
+        .wme-ez-panel .wme-ez-subrow {
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          gap: 6px;
+          margin: 0 0 5px 20px;
+          padding: 3px 6px;
+          border-left: 2px solid #29B6F6;
+          border-radius: 3px;
+          background: var(--surface_default, #f8f9fa);
+        }
+        .wme-ez-panel .wme-ez-subrow label {
+          margin: 0;
+          font-size: 10px;
+          color: var(--content_p2, #5f6368);
+        }
+
+        /* Buttons */
+        .wme-ez-panel .wme-btn-row {
+          display: flex;
+          gap: 5px;
+          margin-bottom: 6px;
+        }
+        .wme-ez-panel .wme-btn {
+          display: inline-flex;
+          align-items: center;
+          justify-content: center;
+          width: 100%;
+          padding: 6px 10px;
+          margin: 0;
+          border: none;
+          border-radius: 5px;
+          font-family: inherit;
+          font-size: 11px;
+          font-weight: 600;
+          line-height: 1.2;
+          text-align: center;
+          color: var(--on_primary, #fff);
+          cursor: pointer;
+          transition: background-color .15s, opacity .15s;
+        }
+        .wme-ez-panel .wme-btn:disabled {
+          opacity: .5;
+          cursor: not-allowed;
+        }
+        .wme-ez-panel .wme-btn-sm {
+          width: auto;
+          padding: 3px 8px;
+          font-size: 10px;
+        }
+        .wme-ez-panel .wme-btn-primary {
+          background: var(--primary, #0073e6);
+          color: var(--on_primary, #fff);
+        }
+        .wme-ez-panel .wme-btn-primary:hover:not(:disabled) {
+          background: var(--primary_variant, #0052a3);
+        }
+        .wme-ez-panel .wme-btn-secondary {
+          background: var(--surface_variant, #f0f1f3);
+          color: var(--content_p1, #202124);
+          border: 1px solid var(--hairline, #dadce0);
+        }
+        .wme-ez-panel .wme-btn-secondary:hover:not(:disabled) {
+          background: var(--surface_default, #f8f9fa);
+        }
+        .wme-ez-panel .wme-btn-danger {
+          background: #E57373;
+          color: #fff;
+        }
+        .wme-ez-panel .wme-btn-danger:hover:not(:disabled) {
+          background: #D32F2F;
+        }
+
+        /* Preset items */
+        .wme-ez-panel .wme-ez-preset-item {
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          gap: 6px;
+          margin-bottom: 4px;
+          padding: 5px 6px;
+          border: 1px solid var(--hairline, #dadce0);
+          border-radius: 5px;
+          background: var(--surface_default, #f8f9fa);
+        }
+        .wme-ez-panel .wme-ez-preset-meta {
+          min-width: 0;
+          flex: 1 1 auto;
+          overflow: hidden;
+          text-overflow: ellipsis;
+          white-space: nowrap;
+          color: var(--content_p1, #202124);
+        }
+        .wme-ez-panel .wme-ez-preset-date {
+          font-size: 9.5px;
+          color: var(--content_p2, #5f6368);
+          margin-left: 4px;
+        }
+        .wme-ez-panel .wme-ez-preset-badge {
+          display: inline-block;
+          padding: 1px 5px;
+          margin-right: 4px;
+          border-radius: 3px;
+          background: #8BC34A;
+          color: #fff;
+          font-size: 9px;
+          font-weight: 700;
+        }
+        .wme-ez-panel .wme-ez-preset-actions {
+          display: flex;
+          align-items: center;
+          gap: 3px;
+          flex: none;
+        }
+        .wme-ez-panel .wme-status {
+          font-size: 10px;
+          font-style: italic;
+          color: var(--content_p2, #5f6368);
+        }
+
+        /* Edit-panel injected controls (lane buttons & node U-turn dark override) */
             .ezroad-lane-buttons-container {
                 display: flex;
                 align-items: center;
@@ -5332,9 +5928,10 @@
                 padding: 4px 5px;
                 margin: 2px 0;
                 flex-wrap: wrap;
-                border: 1px solid #ccc;
+          border: 1px solid var(--hairline, #dadce0);
                 border-radius: 6px;
-                background: rgba(128, 128, 128, 0.05);
+          background: var(--surface_default, #f8f9fa);
+          color: var(--content_p1, #202124);
             }
             .ezroad-lane-buttons-container .ezroad-lane-label {
                 font-size: 12px;
@@ -5342,81 +5939,195 @@
                 margin-right: 6px;
                 white-space: nowrap;
                 min-width: 40px;
+          color: var(--content_p1, #202124);
             }
             .ezroad-lane-buttons-container wz-checkable-chip.ezroad-lane-chip {
                 margin: 0;
             }
-        </style>`);
+        [wz-theme="dark"] #ezroad-uturns-disallow-btn,
+        [wz-theme="dark"] #ezroad-uturns-allow-btn {
+          --wz-button-background-color: var(--always_dark_surface_default) !important;
+        }
+      `;
+      (document.head || document.documentElement).appendChild(styleEl);
+    };
 
-      tabPane.innerHTML = '<div id="ezroadsmod-settings"></div>';
+    // -- Set up the tab for the script (Mode B: 3-tab layout — Roads / Options / Presets)
+    wmeSDK.Sidebar.registerScriptTab().then(({ tabLabel, tabPane }) => {
+      tabLabel.innerText = 'EZRoads Mod';
+      tabLabel.title = 'EZRoads Mod';
+      tabLabel.dataset.scriptName = GM_info.script.name; 
+
+      injectEZPanelStyles();
+
+      tabPane.innerHTML = '<div id="ezroadsmod-settings" class="wme-script-panel wme-ez-panel"></div>';
       const scriptContentPane = $('#ezroadsmod-settings');
-      scriptContentPane.append(styles);
 
-      // Header section
-      const header = $(`<div class="ezroadsmod-section">
-		<h2>EZRoads Mod</h2>
-		<div>Current Version: <b>${scriptVersion}</b></div>
-		<div>Update Keybind: <kbd>G</kbd></div>
-		<div style="font-size: 0.8em;">You can change it in WME keyboard setting!</div>
+      // --- 1. House Crimson Header ---
+      const quickUpdateCombo = getOptions().sdkShortcuts?.QuickUpdate?.combo || null;
+      const header = $(`<div class="wme-header">
+        <a class="wme-header-title" href="${forumURL}" target="_blank" rel="noopener noreferrer">EZRoads Mod Beta</a>
+        <span class="wme-header-version">v${scriptVersion}</span>
+      </div>
+      <div class="wme-ez-keybind-bar" title="Configure shortcuts in WME Settings → Keyboard Shortcuts">
+        <span>Quick Update Keybind</span>
+        <span>${quickUpdateCombo ? `<kbd>${quickUpdateCombo}</kbd>` : '<i>Set in WME Shortcuts</i>'}</span>
 		</div>`);
       scriptContentPane.append(header);
 
-      // Road type and options header
-      const roadTypeHeader = $(`<div class="ezroads-section">
-        <div style="display: flex; align-items: center;">
-        <div style="flex-grow: 1; text-align: center;">Road Type</div>
-        <div style="width: 80px; text-align: center;">Lock</div>
-        <div style="width: 60px; text-align: center;">Speed</div>
+      // --- 2. Multi-Tab Navigation Bar (persisted) ---
+      const ACTIVE_TAB_KEY = 'WME_EZRoads_Mod_ActiveTab';
+      const COLLAPSED_KEY = 'WME_EZRoads_Mod_CollapsedCards';
+      const savedTab = window.localStorage.getItem(ACTIVE_TAB_KEY) || 'roads';
+      let collapsedState = {};
+      try {
+        collapsedState = JSON.parse(window.localStorage.getItem(COLLAPSED_KEY)) || {};
+      } catch (e) {
+        collapsedState = {};
+      }
+      const saveCollapsedState = () => {
+        try {
+          window.localStorage.setItem(COLLAPSED_KEY, JSON.stringify(collapsedState));
+        } catch (e) {}
+      };
+
+      const tabBar = $(`<div class="wme-tabs" role="tablist">
+        <button class="wme-tab" type="button" role="tab" data-tab="roads" aria-controls="wme-ez-pane-roads">Roads</button>
+        <button class="wme-tab" type="button" role="tab" data-tab="options" aria-controls="wme-ez-pane-options">Options</button>
+        <button class="wme-tab" type="button" role="tab" data-tab="presets" aria-controls="wme-ez-pane-presets">Presets</button>
+      </div>`);
+      scriptContentPane.append(tabBar);
+
+      const paneRoads = $('<div id="wme-ez-pane-roads" class="wme-tab-pane" role="tabpanel"></div>');
+      const paneOptions = $('<div id="wme-ez-pane-options" class="wme-tab-pane" role="tabpanel"></div>');
+      const panePresets = $('<div id="wme-ez-pane-presets" class="wme-tab-pane" role="tabpanel"></div>');
+      scriptContentPane.append(paneRoads, paneOptions, panePresets);
+
+      const panesByKey = { roads: paneRoads, options: paneOptions, presets: panePresets };
+      const activateTab = (tabKey) => {
+        const key = panesByKey[tabKey] ? tabKey : 'roads';
+        tabBar.find('button.wme-tab').each(function () {
+          const isTarget = $(this).data('tab') === key;
+          $(this)
+            .toggleClass('wme-tab-active', isTarget)
+            .attr('aria-selected', isTarget ? 'true' : 'false')
+            .attr('tabindex', isTarget ? '0' : '-1');
+        });
+        Object.keys(panesByKey).forEach((k) => {
+          panesByKey[k].prop('hidden', k !== key);
+        });
+        try {
+          window.localStorage.setItem(ACTIVE_TAB_KEY, key);
+        } catch (e) {}
+      };
+
+      tabBar.on('click', 'button.wme-tab', function () {
+        activateTab($(this).data('tab'));
+      });
+      activateTab(savedTab);
+
+      // Helper to build a collapsible card with persisted state & keyboard toggle
+      const createCollapsibleCard = (storageKey, titleText, initialCountText = '') => {
+        const isCollapsed = collapsedState[storageKey] === true;
+        const card = $(`<div class="wme-card wme-card-collapsible${isCollapsed ? ' wme-card-collapsed' : ''}">
+          <div class="wme-card-header" role="button" tabindex="0" aria-expanded="${!isCollapsed}">
+            <span class="wme-caret">${isCollapsed ? '▸' : '▾'}</span>
+            <span class="wme-card-title">${titleText}</span>
+            ${initialCountText !== null ? `<span class="wme-card-count">${initialCountText}</span>` : ''}
+        </div>
+          <div class="wme-card-body"></div>
+        </div>`);
+
+        const toggleCard = () => {
+          const nowCollapsed = !card.hasClass('wme-card-collapsed');
+          card.toggleClass('wme-card-collapsed', nowCollapsed);
+          card.find('> .wme-card-header').attr('aria-expanded', String(!nowCollapsed));
+          card.find('> .wme-card-header > .wme-caret').text(nowCollapsed ? '▸' : '▾');
+          collapsedState[storageKey] = nowCollapsed;
+          saveCollapsedState();
+        };
+
+        card.find('> .wme-card-header')
+          .on('click', toggleCard)
+          .on('keydown', (e) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault();
+              toggleCard();
+            }
+          });
+
+        return { card, body: card.find('> .wme-card-body'), countEl: card.find('> .wme-card-header > .wme-card-count') };
+      };
+
+      // --- TAB 1: ROADS ---
+      const roadsCard = $(`<div class="wme-card">
+        <div class="wme-card-header">
+          <span class="wme-card-title">Road Type, Lock &amp; Speed</span>
+        </div>
+        <div class="wme-card-body">
+          <div class="wme-ez-road-head">
+            <span style="flex:1 1 auto;">Road Type</span>
+            <span style="width:66px; text-align:center;">Lock</span>
+            <span style="width:48px; text-align:center;">Speed</span>
+          </div>
+        <div id="road-type-options"></div>
         </div>
         </div>`);
-      scriptContentPane.append(roadTypeHeader);
-
-      // Road type section with header
-      const roadTypeSection = $(`<div class="ezroads-section">
-        <div id="road-type-options"></div>
-        </div>`);
-      scriptContentPane.append(roadTypeSection);
-
-      const roadTypeOptions = roadTypeSection.find('#road-type-options');
+      const roadTypeOptions = roadsCard.find('#road-type-options');
       roadTypes.forEach((roadType) => {
         roadTypeOptions.append(createRadioButton(roadType));
       });
-      // Additional options section
-      const additionalSection = $(`<div class="ezroadsmod-section">
-            <h5>Additional Options</h5>
-            <div id="additional-options"></div>
-        </div>`);
-      scriptContentPane.append(additionalSection);
+      paneRoads.append(roadsCard);
 
-      const additionalOptions = additionalSection.find('#additional-options');
-      checkboxOptions.forEach((option) => {
-        additionalOptions.append(createCheckbox(option));
+      // --- TAB 2: OPTIONS (3 collapsible cards with live Active/Total badges) ---
+      const optionGroups = [
+        {
+          storageKey: 'grp_updates',
+          title: 'Segment Updates',
+          keys: ['setStreet', 'setStreetCity', 'unpaved', 'setLock', 'updateSpeed', 'enableUTurn', 'copySegmentName', 'copySegmentAttributes', 'restrictExceptMotorbike'],
+        },
+        {
+          storageKey: 'grp_validation',
+          title: 'Validation & Overlays',
+          keys: ['showSegmentLength', 'checkGeometryIssues', 'validateNodeConnection'],
+        },
+        {
+          storageKey: 'grp_workflow',
+          title: 'Workflow & Edit Panel',
+          keys: ['autosave', 'autoApplyToNewSegments', 'updateLanes'],
+        },
+      ];
 
-        // Add threshold input right after the checkGeometryIssues checkbox
+      const groupCountRefreshers = [];
+      const refreshAllGroupCounts = () => {
+        groupCountRefreshers.forEach((fn) => fn());
+      };
+      window._ezroadRefreshCounts = refreshAllGroupCounts;
+
+      optionGroups.forEach((group) => {
+        const groupOpts = group.keys
+          .map((k) => checkboxOptions.find((o) => o.key === k))
+          .filter(Boolean);
+        const { card, body, countEl } = createCollapsibleCard(group.storageKey, group.title, '');
+
+        const updateCount = () => {
+          const optsNow = getOptions();
+          const active = groupOpts.filter((o) => Boolean(optsNow[o.key])).length;
+          countEl.text(`${active}/${groupOpts.length}`);
+        };
+        groupCountRefreshers.push(updateCount);
+
+        groupOpts.forEach((option) => {
+          body.append(createCheckbox(option, refreshAllGroupCounts));
+
         if (option.key === 'checkGeometryIssues') {
-      const geometryThresholdDiv = $(`<div class="ezroadsmod-option" style="margin-left: 20px; margin-top: -5px;">
-        <label for="geometryIssueThreshold" style="font-size: 0.9em;">Threshold distance (meters):</label>
-        <input type="number" id="geometryIssueThreshold" min="0.1" max="10" step="0.1" value="${
+            const geometryThresholdDiv = $(`<div class="wme-ez-subrow">
+              <label for="geometryIssueThreshold">Threshold distance (m)</label>
+              <input type="number" id="geometryIssueThreshold" class="wme-ez-num" min="0.1" max="10" step="0.1" value="${
           localOptions.geometryIssueThreshold || 2
-        }" style="width: 60px; margin-left: 5px;" title="Distance in meters to check for geometry nodes near segment endpoints">
+              }" title="Distance in meters to check for geometry nodes near segment endpoints">
       </div>`);
-      additionalOptions.append(geometryThresholdDiv);
-        }
-        
-        // Add connection radius input right after the validateNodeConnection checkbox
-        if (option.key === 'validateNodeConnection') {
-          const connectionRadiusDiv = $(`<div class="ezroadsmod-option" style="margin-left: 20px; margin-top: -5px;">
-            <label for="connectionCheckRadius" style="font-size: 0.9em;">Connection check radius (meters):</label>
-            <input type="number" id="connectionCheckRadius" min="1" max="20" step="0.5" value="${
-              localOptions.connectionCheckRadius || 5
-            }" style="width: 60px; margin-left: 5px;" title="Radius in meters to check if a disconnected node is near another segment">
-          </div>`);
-          additionalOptions.append(connectionRadiusDiv);
-        }
-      });
-
-      // Handle geometry threshold input change
-      $(document).on('change', '#geometryIssueThreshold', function () {
+            geometryThresholdDiv.find('input').on('change', function () {
         let thresholdValue = parseFloat($(this).val());
         if (isNaN(thresholdValue) || thresholdValue < 0.1) {
           thresholdValue = 2;
@@ -5426,14 +6137,21 @@
           $(this).val(10);
         }
         update('geometryIssueThreshold', thresholdValue);
-        // Refresh display if geometry check is enabled
-        if (localOptions.checkGeometryIssues) {
+              if (getOptions().checkGeometryIssues) {
           rebuildSegmentLengthDisplay();
         }
       });
+            body.append(geometryThresholdDiv);
+          }
 
-      // Handle connection check radius input change
-      $(document).on('change', '#connectionCheckRadius', function () {
+          if (option.key === 'validateNodeConnection') {
+            const connectionRadiusDiv = $(`<div class="wme-ez-subrow">
+              <label for="connectionCheckRadius">Connection check radius (m)</label>
+              <input type="number" id="connectionCheckRadius" class="wme-ez-num" min="1" max="20" step="0.5" value="${
+                localOptions.connectionCheckRadius || 5
+              }" title="Radius in meters to check if a disconnected node is near another segment">
+            </div>`);
+            connectionRadiusDiv.find('input').on('change', function () {
         let radiusValue = parseFloat($(this).val());
         if (isNaN(radiusValue) || radiusValue < 1) {
           radiusValue = 5;
@@ -5443,48 +6161,150 @@
           $(this).val(20);
         }
         update('connectionCheckRadius', radiusValue);
-        // Refresh display if segment connection validation is enabled
-        if (localOptions.validateNodeConnection) {
+              if (getOptions().validateNodeConnection) {
           rebuildSegmentLengthDisplay();
         }
       });
+            body.append(connectionRadiusDiv);
+          }
+        });
 
-      // Update all lock dropdowns when setLock checkbox changes
-      $(document).on('click', '#setLock', function () {
-        const isChecked = $(this).prop('checked');
-        $('.road-lock-level').prop('disabled', !isChecked);
+        updateCount();
+        paneOptions.append(card);
       });
 
-      // Update all speed inputs when updateSpeed checkbox changes
-      $(document).on('click', '#updateSpeed', function () {
-        const isChecked = $(this).prop('checked');
-        $('.road-speed').prop('disabled', !isChecked);
-        log('Speed update option changed to: ' + isChecked);
-      });
+      // --- TAB 3: PRESETS, EXPORT/IMPORT & RESET ---
+      const presetsCardObj = createCollapsibleCard('grp_presets', 'Custom Lock/Speed Presets', '');
+      presetsCardObj.body.append(`
+        <div class="wme-btn-row">
+          <input id="ezroadsmod-preset-name" class="wme-ez-input" type="text" placeholder="Preset name">
+          <button id="ezroadsmod-save-preset-btn" class="wme-btn wme-btn-primary wme-btn-sm" type="button">Save</button>
+          </div>
+        <div id="ezroadsmod-presets-list"></div>
+      `);
+      panePresets.append(presetsCardObj.card);
 
-      // Reset button section
-      const resetButton = $(`<button class="ezroadsmod-reset-button">Reset All Options</button>`);
-      resetButton.on('click', function () {
-        if (confirm('Are you sure you want to reset all options to default values? It will reload the webpage!')) {
-          resetOptions();
+      const refreshPresetsList = () => {
+        const presets = getCustomPresets();
+        const presetsListDiv = presetsCardObj.body.find('#ezroadsmod-presets-list');
+        presetsListDiv.empty();
+
+        const presetNames = Object.keys(presets);
+        presetsCardObj.countEl.text(`${presetNames.length}`);
+        const currentPresetName = getCurrentPresetName();
+        const isModified = isCurrentPresetModified();
+
+        if (presetNames.length === 0) {
+          presetsListDiv.append('<div class="wme-status">No presets saved.</div>');
+          return;
+        }
+
+        presetNames.forEach((presetName) => {
+          const presetData = presets[presetName];
+          const savedDate = presetData.savedAt ? new Date(presetData.savedAt).toLocaleDateString() : 'Unknown';
+          const isCurrent = currentPresetName === presetName && !isModified;
+          const currentIndicator = isCurrent ? '<span class="wme-ez-preset-badge">Current</span>' : '';
+
+          const presetDiv = $(`
+            <div class="wme-ez-preset-item">
+              <div class="wme-ez-preset-meta" title="${presetName} (${savedDate})">
+                  <strong>${presetName}</strong>
+                <span class="wme-ez-preset-date">(${savedDate})</span>
+                </div>
+              <div class="wme-ez-preset-actions">
+                  ${currentIndicator}
+                <button class="ezroadsmod-load-preset-btn wme-btn wme-btn-secondary wme-btn-sm" type="button" data-preset-name="${presetName}">Load</button>
+                <button class="ezroadsmod-delete-preset-btn wme-btn wme-btn-danger wme-btn-sm" type="button" data-preset-name="${presetName}">Delete</button>
+                </div>
+              </div>
+          `);
+          presetsListDiv.append(presetDiv);
+        });
+      };
+
+      refreshPresetsList();
+      presetsCardObj.body.find('#ezroadsmod-presets-list').on('refresh-presets', refreshPresetsList);
+
+      presetsCardObj.body.on('click', '#ezroadsmod-save-preset-btn', function () {
+        const presetName = presetsCardObj.body.find('#ezroadsmod-preset-name').val().trim();
+        if (!presetName) {
+          alert('Please enter a preset name.');
+          return;
+        }
+        const presets = getCustomPresets();
+        if (presets[presetName]) {
+          if (!confirm(`Preset "${presetName}" already exists. Overwrite it?`)) return;
+          }
+        if (saveCustomPreset(presetName)) {
+          presetsCardObj.body.find('#ezroadsmod-preset-name').val('');
+          refreshPresetsList();
+          if (WazeToastr?.Alerts) {
+            WazeToastr.Alerts.success(`${scriptName}`, `Preset "${presetName}" saved!`, false, false, 2000);
+          } else {
+            alert(`${scriptName} Preset "${presetName}" saved!`);
+          }
         }
       });
-      scriptContentPane.append(resetButton);
 
-      // --- Export/Import Config UI ---
-      const exportImportSection = $(
-        `<div class="ezroadsmod-section" style="margin-top:10px;">
-          <div style="display:flex; align-items:center; gap:5px; margin-bottom:5px;">
-            <button id="ezroadsmod-export-btn" style="font-size:0.9em;padding:4px 8px;white-space:nowrap;">Export Lock/Speed Config</button>
-            <button id="ezroadsmod-import-btn" style="font-size:0.9em;padding:4px 8px;white-space:nowrap;">Import Lock/Speed Config</button>
-          </div>
-          <input id="ezroadsmod-import-input" type="text" placeholder="Paste config here" style="width:95%;font-size:0.9em;padding:3px;">
-        </div>`
-      );
-      scriptContentPane.append(exportImportSection);
+      presetsCardObj.body.on('click', '.ezroadsmod-load-preset-btn', function () {
+        const presetName = $(this).data('preset-name');
+        if (loadCustomPreset(presetName)) {
+          const options = getOptions();
+          localOptions.locks = options.locks;
+          localOptions.speeds = options.speeds;
 
-      // Export logic
-      $(document).on('click', '#ezroadsmod-export-btn', function () {
+          $('.road-lock-level').each(function () {
+            const roadId = $(this).data('road-id');
+            const lockSetting = localOptions.locks.find((l) => l.id == roadId);
+            if (lockSetting) $(this).val(lockSetting.lock);
+          });
+
+          $('.road-speed').each(function () {
+            const roadId = $(this).data('road-id');
+            const speedSetting = localOptions.speeds.find((s) => s.id == roadId);
+            if (speedSetting) $(this).val(speedSetting.speed);
+          });
+
+          refreshPresetsList();
+
+          if (WazeToastr?.Alerts) {
+            WazeToastr.Alerts.success(`${scriptName}`, `Preset "${presetName}" loaded!`, false, false, 2000);
+          } else {
+            alert(`${scriptName} Preset "${presetName}" loaded!`);
+          }
+        } else {
+          alert(`${scriptName} Failed to load preset "${presetName}".`);
+        }
+      });
+
+      presetsCardObj.body.on('click', '.ezroadsmod-delete-preset-btn', function () {
+        const presetName = $(this).data('preset-name');
+        if (!confirm(`Are you sure you want to delete preset "${presetName}"?`)) return;
+
+        if (deleteCustomPreset(presetName)) {
+          refreshPresetsList();
+          if (WazeToastr?.Alerts) {
+            WazeToastr.Alerts.success(`${scriptName}`, `Preset "${presetName}" deleted!`, false, false, 2000);
+          } else {
+            alert(`${scriptName} Preset "${presetName}" deleted!`);
+          }
+        } else {
+          alert(`${scriptName} Failed to delete preset "${presetName}".`);
+        }
+      });
+
+      // Export / Import Card
+      const exportImportCard = createCollapsibleCard('grp_export_import', 'Export / Import Config', null);
+      exportImportCard.body.append(`
+        <div class="wme-btn-row">
+          <button id="ezroadsmod-export-btn" class="wme-btn wme-btn-secondary" type="button">Export Config</button>
+          <button id="ezroadsmod-import-btn" class="wme-btn wme-btn-primary" type="button">Import Config</button>
+        </div>
+        <input id="ezroadsmod-import-input" class="wme-ez-input" type="text" placeholder="Paste exported JSON config here">
+      `);
+      panePresets.append(exportImportCard.card);
+
+      exportImportCard.body.on('click', '#ezroadsmod-export-btn', function () {
         const options = getOptions();
         const presets = getCustomPresets();
         const exportData = {
@@ -5493,7 +6313,6 @@
           customPresets: presets,
         };
         const exportStr = JSON.stringify(exportData, null, 2);
-        // Copy to clipboard
         navigator.clipboard.writeText(exportStr).then(
           () => {
             if (WazeToastr?.Alerts) {
@@ -5508,9 +6327,8 @@
         );
       });
 
-      // Import logic
-      $(document).on('click', '#ezroadsmod-import-btn', function () {
-        const importStr = $('#ezroadsmod-import-input').val();
+      exportImportCard.body.on('click', '#ezroadsmod-import-btn', function () {
+        const importStr = exportImportCard.body.find('#ezroadsmod-import-input').val();
         if (!importStr) {
           alert(`[${scriptName}] Please paste a config string to import.`);
           return;
@@ -5527,31 +6345,27 @@
           options.locks = importData.locks;
           options.speeds = importData.speeds;
           saveOptions(options);
-          // Update in-memory localOptions and UI
           localOptions.locks = importData.locks;
           localOptions.speeds = importData.speeds;
 
-          // Import custom presets if they exist
           if (importData.customPresets) {
             window.localStorage.setItem('WME_EZRoads_Mod_CustomPresets', JSON.stringify(importData.customPresets));
             refreshPresetsList();
           }
 
-          // Update lock dropdowns
           $('.road-lock-level').each(function () {
             const roadId = $(this).data('road-id');
             const lockSetting = localOptions.locks.find((l) => l.id == roadId);
             if (lockSetting) $(this).val(lockSetting.lock);
           });
-          // Update speed inputs
           $('.road-speed').each(function () {
             const roadId = $(this).data('road-id');
             const speedSetting = localOptions.speeds.find((s) => s.id == roadId);
             if (speedSetting) $(this).val(speedSetting.speed);
           });
+          const presetsCount = importData.customPresets ? Object.keys(importData.customPresets).length : 0;
+          const message = presetsCount > 0 ? `Config imported with ${presetsCount} preset(s)!` : 'Config imported and applied!';
           if (WazeToastr?.Alerts) {
-            const presetsCount = importData.customPresets ? Object.keys(importData.customPresets).length : 0;
-            const message = presetsCount > 0 ? `Config imported with ${presetsCount} preset(s)!` : 'Config imported and applied!';
             WazeToastr.Alerts.success(`${scriptName}`, message, false, false, 2000);
           } else {
             alert(`${scriptName} ${message}`);
@@ -5561,145 +6375,16 @@
         }
       });
 
-      // --- Custom Presets UI ---
-      const customPresetsSection = $(
-        `<div class="ezroadsmod-section" style="margin-top:15px; padding-top:12px; border-top: 1px solid #ccc;">
-          <div style="font-weight:bold; margin-bottom:6px; font-size:0.95em;">Custom Lock/Speed Presets</div>
-          <div style="margin-bottom:6px;">
-            <input id="ezroadsmod-preset-name" type="text" placeholder="Preset name" style="width:45%;margin-right:5px;font-size:0.9em;padding:3px;">
-            <button id="ezroadsmod-save-preset-btn" style="font-size:0.9em;padding:3px 8px;">Save</button>
-          </div>
-          <div id="ezroadsmod-presets-list" style="margin-top:6px;"></div>
-        </div>`
-      );
-      scriptContentPane.append(customPresetsSection);
-
-      // Function to refresh the presets list UI
-      const refreshPresetsList = () => {
-        const presets = getCustomPresets();
-        const presetsListDiv = $('#ezroadsmod-presets-list');
-        presetsListDiv.empty();
-
-        const presetNames = Object.keys(presets);
-        const currentPresetName = getCurrentPresetName();
-        const isModified = isCurrentPresetModified();
-
-        if (presetNames.length === 0) {
-          presetsListDiv.append('<div style="color:#888;font-style:italic;font-size:0.85em;">No presets saved.</div>');
-          return;
-        }
-
-        presetNames.forEach((presetName) => {
-          const presetData = presets[presetName];
-          const savedDate = presetData.savedAt ? new Date(presetData.savedAt).toLocaleDateString() : 'Unknown';
-          const isCurrent = currentPresetName === presetName && !isModified;
-          const currentIndicator = isCurrent ? '<span style="color:#4CAF50; font-weight:bold; margin-right:5px;">Current</span>' : '';
-
-          const presetDiv = $(
-            `<div class="ezroadsmod-preset-item" style="margin-bottom:5px; padding:5px 5px 5px 5px; background-color:rgba(128, 128, 128, 0.12); border-radius:3px;">
-              <div style="display:flex; align-items:center; justify-content:space-between; padding-right:10px;">
-                <div style="font-size:1.0em;">
-                  <strong>${presetName}</strong>
-                  <span style="font-size:0.85em; color: #949494ff; margin-left:5px;">(${savedDate})</span>
-                </div>
-                <div style="white-space:nowrap;">
-                  ${currentIndicator}
-                  <button class="ezroadsmod-load-preset-btn" data-preset-name="${presetName}" style="margin-right:2px;font-size:0.9em;padding:2px 5px;">Load</button>
-                  <button class="ezroadsmod-delete-preset-btn" data-preset-name="${presetName}" style="background-color:#f44336; color:white;font-size:0.9em;padding:3px 8px;">Delete</button>
-                </div>
-              </div>
-            </div>`
-          );
-          presetsListDiv.append(presetDiv);
-        });
-      };
-
-      // Initial load of presets list
-      refreshPresetsList();
-
-      // Add event listener for refreshing presets list when settings change
-      $('#ezroadsmod-presets-list').on('refresh-presets', refreshPresetsList);
-
-      // Save preset
-      $(document).on('click', '#ezroadsmod-save-preset-btn', function () {
-        const presetName = $('#ezroadsmod-preset-name').val().trim();
-        if (!presetName) {
-          alert('Please enter a preset name.');
-          return;
-        }
-
-        const presets = getCustomPresets();
-        if (presets[presetName]) {
-          if (!confirm(`Preset "${presetName}" already exists. Overwrite it?`)) {
-            return;
-          }
-        }
-
-        if (saveCustomPreset(presetName)) {
-          $('#ezroadsmod-preset-name').val('');
-          refreshPresetsList();
-          if (WazeToastr?.Alerts) {
-            WazeToastr.Alerts.success(`${scriptName}`, `Preset "${presetName}" saved!`, false, false, 2000);
-          } else {
-            alert(`${scriptName} Preset "${presetName}" saved!`);
-          }
+      // Danger Zone: Reset All Options
+      const resetCard = $(`<div class="wme-card">
+        <button class="wme-btn wme-btn-danger" type="button" id="ezroadsmod-reset-btn">Reset All Options</button>
+      </div>`);
+      resetCard.find('#ezroadsmod-reset-btn').on('click', function () {
+        if (confirm('Are you sure you want to reset all options to default values? It will reload the webpage!')) {
+          resetOptions();
         }
       });
-
-      // Load preset
-      $(document).on('click', '.ezroadsmod-load-preset-btn', function () {
-        const presetName = $(this).data('preset-name');
-        if (loadCustomPreset(presetName)) {
-          // Update in-memory localOptions
-          const options = getOptions();
-          localOptions.locks = options.locks;
-          localOptions.speeds = options.speeds;
-
-          // Update lock dropdowns
-          $('.road-lock-level').each(function () {
-            const roadId = $(this).data('road-id');
-            const lockSetting = localOptions.locks.find((l) => l.id == roadId);
-            if (lockSetting) $(this).val(lockSetting.lock);
-          });
-
-          // Update speed inputs
-          $('.road-speed').each(function () {
-            const roadId = $(this).data('road-id');
-            const speedSetting = localOptions.speeds.find((s) => s.id == roadId);
-            if (speedSetting) $(this).val(speedSetting.speed);
-          });
-
-          // Refresh the presets list to show the current indicator
-          refreshPresetsList();
-
-          if (WazeToastr?.Alerts) {
-            WazeToastr.Alerts.success(`${scriptName}`, `Preset "${presetName}" loaded!`, false, false, 2000);
-          } else {
-            alert(`${scriptName} Preset "${presetName}" loaded!`);
-          }
-        } else {
-          alert(`${scriptName} Failed to load preset "${presetName}".`);
-        }
-      });
-
-      // Delete preset
-      $(document).on('click', '.ezroadsmod-delete-preset-btn', function () {
-        const presetName = $(this).data('preset-name');
-        if (!confirm(`Are you sure you want to delete preset "${presetName}"?`)) {
-          return;
-        }
-
-        if (deleteCustomPreset(presetName)) {
-          refreshPresetsList();
-          if (WazeToastr?.Alerts) {
-            WazeToastr.Alerts.success(`${scriptName}`, `Preset "${presetName}" deleted!`, false, false, 2000);
-          } else {
-            alert(`${scriptName} Preset "${presetName}" deleted!`);
-          }
-        } else {
-          alert(`${scriptName} Failed to delete preset "${presetName}".`);
-        }
-      });
+      panePresets.append(resetCard);
     });
   };
   function scriptupdatemonitor() {
@@ -5717,62 +6402,56 @@
   scriptupdatemonitor();
   console.log(`${scriptName} initialized.`);
 
-  // CSS styling for U-turn counters and UI (imported from WME Switch Uturns)
-  const ezroadUturnCss = `
-    .ezroad-uturns-info .button-toolbar {
-      padding: 8px;
-    }
-    p.ezroad-uturns-counter {
-      margin-top: 15px;
-      padding-left: 15px;
-    }
-    p.ezroad-uturns-info {
-      border-top: 1px solid #ccc;
-      color: #777;
-      font-size: x-small;
-      margin-top: 15px;
-      padding-top: 10px;
-      text-align: center;
-    }
-    #ezroad-uturns {
-      padding: 16px;
-    }
-    [wz-theme="dark"] #ezroad-uturns-disallow-btn {
-      --wz-button-background-color: var(--always_dark_surface_default) !important;
-    }
-    [wz-theme="dark"] #ezroad-uturns-allow-btn {
-      --wz-button-background-color: var(--always_dark_surface_default) !important;
-    }
-  `;
-  
-  // Inject CSS styling
-  if (document.head) {
-    const styleElement = document.createElement('style');
-    styleElement.textContent = ezroadUturnCss;
-    document.head.appendChild(styleElement);
-  }
-
-  // Custom code to run after WME bootstrap for legacy require calls for UTurn action. without it WazeActionSetTurn is undefined.
-    let WazeActionSetTurn
-
-$(document).on('bootstrap.wme', () => {
-    // Require Waze components with a check for .default (ES6 modules)
-    const SetTurnModule = require('Waze/Model/Graph/Actions/SetTurn');
-    WazeActionSetTurn = SetTurnModule.default || SetTurnModule;
-});
-
-// Fallback: If bootstrap already happened, try to require it now
-if (typeof require !== 'undefined') {
-    try {
-        const SetTurnModule = require('Waze/Model/Graph/Actions/SetTurn');
-        WazeActionSetTurn = SetTurnModule.default || SetTurnModule;
-    } catch (e) {
-        console.warn('EZRoads Mod: Could not load WazeActionSetTurn immediately.');
-    }
-}
+  // Cached reference to Waze/Model/Graph/Actions/SetTurn, loaded via ensureWazeActionSetTurnLoaded()
+  // in WME_EZRoads_Mod_init() (after wme-ready) and on demand if needed.
+  let WazeActionSetTurn;
 
   /*
 Changelog
+<strong>Version 2.7.8.2 - 2026-12-06:</strong><br>
+    - Redesigned the sidebar panel into a 3-tab layout (Roads / Options / Presets) with a crimson house header, keybind status strip, and 3px cyan accent bars.<br>
+    - Consolidated all panel CSS into a single id-guarded stylesheet (#wme-ez-panel-styles) using verified WME CSS variables (--background_default, --surface_default, --content_p1/p2/p3, --primary, --hairline) for seamless Light &amp; Dark mode support; also themed the edit-panel lane buttons and node U-turn panel.<br>
+    - Grouped options into 3 collapsible cards with keyboard-accessible headers, persisted tab &amp; collapsed states, and live (active/total) count badges synced with keyboard shortcut toggles.<br>
+    - Fixed checkbox double-firing by binding change handlers directly on &lt;input type="checkbox"&gt; instead of click on parent wrappers.<br>
+    - Fixed out-of-viewport U-turn error ("Couldn't find segment with id ...") by replacing redundant Turns.getTurnsThroughNode() calls with Turns.isTurnAllowed() and adding getNodeUturnsSafe() fallback for partial/edge nodes.<br>
+    - Cleaned up remaining migratable legacy calls: removed $(document).on('bootstrap.wme', ...) and replaced wSeg.isOneWay() / wSeg.isTurnAllowed() with SDK Turns.canEditTurnsThroughNode() and Turns.isTurnAllowed().<br>
+<strong>Version 2.7.8.0 - 2026-12-06:</strong><br>
+    - Migrated to WME SDK async mode (getWmeSdk({ mode: 'async' })) across all SDK modules (DataModel, Editing, Map, Shortcuts, State, Sidebar) ahead of WME's Zustand async store transition.<br>
+    - Fixed bootstrap ready-state check (State.isReady() method call + wme-ready callback reference) and fixed wme-data-model-objects-changed model name ('segments' instead of 'Segment').<br>
+    - Motorbike-only restriction now applies to all selected segments (instead of only the first), preserves existing restriction timeFrames &amp; validates laneScope, deduplicates identical rules, and is awaited inside Quick Update.<br>
+    - Added safeAutosave() and Editing.isEditingAllowed() / hasPermissions() guards across write paths so no-op updates or read-only states never throw unhandled InvalidStateError.<br>
+    - Fixed geometry issue tooltip distance rounding operator precedence bug, fixed recreateSegmentIfNeeded empty-city fallback (no longer passes country ID as cityId), fixed HRCS max lock cap (5 = L6), and fixed Import Config fallback alert ReferenceError.<br>
+    - Optimized viewport overlays &amp; HRCS lock traversal (single getAll() pass, native segment.length / segment.isDrivable, race-safe render generation guard, batched getMapPixelFromLonLat).<br>
+<strong>Version 2.7.7.1 - 2026-10-09:</strong><br>
+    - Removed the fixed 100/200/450ms delays from the Quick Update pipeline (handleUpdate) and replaced them with awaited, ordered phases. Those delays were introduced before the SDK supported grouped updateSegment writes, when the data model needed time to settle between edits. Verified against WME SDK beta v2.373 that Segments.updateSegment applies synchronously and accepts grouped parameters, so the timers were only ever buying a deterministic order - which awaiting the phases gives directly.<br>
+    - New order is explicit: attribute copy -> road type/lock/speed/unpaved -> address -> segment name -> U-turn, all awaited per selected segment.<br>
+    - Autosave now awaits Editing.save() (a Promise) instead of a 600ms timer, so the completion toast no longer races the save.<br>
+    - Kept the delays that cover a real async gap (WME materialising a brand-new segment): the 300ms wait before enabling turns after a pedestrian<->routable recreation, and the 350ms auto-apply debounce.<br>
+    - The auto-apply pass now awaits handleUpdate() and clears its suppression flags in a finally, instead of guessing with a 1500ms timeout.<br>
+<strong>Version 2.7.7.0 - 2026-10-09:</strong><br>
+    - Added an "Auto-apply to new segments" option (default off). When enabled, every newly created segment (drawn, split, roundabout, ...) is updated automatically using the currently active options - the same code path as the Quick Update Segment button. Detection uses the WME SDK data model "objects added" event (wme-data-model-objects-added, after trackDataModelEvents), with DataModel.isNew() confirming the object is a brand-new unsaved segment.<br>
+    - The option can be toggled from the settings panel or via its own keyboard shortcut (configurable in WME Settings \u2192 Keyboard Shortcuts), consistent with the other feature toggles.<br>
+    - Auto-applied updates never autosave. While an auto-apply pass runs, the script-wide "Autosave on Action" is suppressed, so the changes remain unsaved for you to review. Every other trigger (Quick Update button, keyboard shortcuts) still autosaves exactly as before.<br>
+    - Re-entrancy is guarded two ways: the handler ignores its own writes (they fire objects-changed, not objects-added) and a suppression flag plus an already-applied id set prevent reprocessing the same segment.<br>
+<strong>Version 2.7.6.6 - 2026-10-06:</strong><br>
+    - Verified the 2.7.6.5 fix end to end: create a segment two-way with a U-turn allowed, change it to one-way, Save - it now succeeds. The cleanup log shows the leftover allowed U-turn being disallowed at each node, and nothing left to clean on the next pass.<br>
+    - Removed the temporary [EZRoad][DIAG] logging that was used to pin down the timing, and dropped the now-redundant disallowOneWaySegmentUturns() call from inside the Quick Update chain. The event-driven reconciler (wme-after-edit, debounced 250ms) is the single path, so there is one place that decides when the cleanup runs instead of two that can disagree.<br>
+    - No behaviour change beyond that: the cleanup is still disallow-only and still returns immediately for a two-way segment.<br>
+<strong>Version 2.7.6.5 - 2026-10-06:</strong><br>
+    - The one-way U-turn cleanup now runs on edit events (wme-after-edit), debounced 250ms, instead of a fixed 450ms delay inside the Quick Update chain. Why: the direction change is written by the road-type path, and the data model does not report isTwoWay=false until that change has actually landed. The delayed call therefore read the segment as "still two-way" and early-outed without cleaning anything - confirmed in console on beta v2.373 (at 450ms: isTwoWay=true; after the edit settled: isTwoWay=false). Edit events fire after the change is recorded, so the state is current when the cleanup runs.<br>
+    - This is the real fix for the 2.7.6.4 change, which was correct in logic but wrong in timing. It also covers manual Save (not just Quick Update), because the cleanup no longer depends on the update chain running.<br>
+    - The cleanup remains disallow-only: it can never enable a U-turn, and returns immediately for a two-way segment, so running it on every edit is safe.<br>
+    - Temporary [EZRoad][DIAG] logging is still in place to confirm the fix, and will be removed once verified.<br>
+<strong>Version 2.7.6.4 - 2026-10-06:</strong><br>
+    - Fixed a save error that occurred when a segment was created two-way with a U-turn allowed, then changed to one-way. WME refuses to save an allowed U-turn on a one-way segment, so the leftover record made the save fail with an error.<br>
+    - Added disallowOneWaySegmentUturns(): a cleanup-only reconciliation that runs on every Quick Update for each selected segment regardless of the Enable U-Turn option. If the segment is no longer two-way, any allowed U-turn on it is set back to DISALLOW before the save, so the invalid state can no longer reach WME. It only ever disallows - it can never enable a U-turn - so it is safe to run unconditionally.<br>
+    - This closes a gap left by the 2.7.6.3 guard: that change stopped the script from *creating* a U-turn on a one-way segment, but a direction change performed outside the U-turn feature could still leave an *existing* allowed U-turn behind, which the guard alone did not clean up.<br>
+<strong>Version 2.7.6.3 - 2026-10-06:</strong><br>
+    - U-turn edits are now guarded against one-way segments. A U-turn only exists on a two-way segment (WME cannot allow a U-turn where there is no reverse direction), so a one-way U-turn record must never be flipped. All three mutation paths are covered: "Allow/Disallow All U-Turns at Node", the Toggle U-Turn A/B shortcuts, and the Enable U-Turn option in the bulk update. One-way U-turns are skipped rather than reported as errors, so a mixed node still processes its valid two-way U-turns; if nothing is actionable the action is a no-op with a count of what was skipped.<br>
+    - Added isTwoWaySegmentForUturn(): one shared definition of "two-way" (SDK Segment.isTwoWay, falling back to the raw direction and defaulting to false on error) replaces the previously separate checks, including the raw isTwoWay check in switchSegmentUturn and the isOneWay() check in the bulk path.<br>
+    - Kept the legacy WazeActionSetTurn path for U-turns, deliberately and with the reason recorded in the code. Verified on WME beta v2.373 that SDK DataModel.Turns.updateTurn throws "DataModelNotFoundError: turn with id: ... not found in data model" for every U-turn id returned by getTurnsThroughNode, and that Turns.getById cannot resolve those ids either - U-turns are node-synthesised, not stored turns, so the SDK turn model does not cover them. Normal turns still use the SDK (see enableAllTurnsForSegment); only U-turns need the legacy action. Re-test only if a future SDK changelog changes the turn model.<br>
+<strong>Version 2.7.6.2 - 2026-09-27:</strong><br>
+    - Bug fixes and performance improvements.<br>
 <strong>Version 2.7.6.1 - 2026-09-26:</strong><br>
     - Shortcut registration now asks the shared "WME Key Codes" library (v1.1.0) for the ordered list of key spellings to try, instead of rebuilding that rule locally. Two copies of one rule is how they drift apart, and the drift is exactly what broke Ctrl+Up: the script asked the library to render a combo and WME to bind it, with nothing checking that those two agreed.<br>
     - If the loaded library is older than 1.1.0 (e.g. served from the @require cache) the script falls back to the saved spellings and warns, so name-only keys are visibly affected rather than silently dead.<br>

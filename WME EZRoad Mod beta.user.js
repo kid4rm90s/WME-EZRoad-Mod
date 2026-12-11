@@ -5956,7 +5956,8 @@
     // -- Set up the tab for the script (Mode B: 3-tab layout — Roads / Options / Presets)
     wmeSDK.Sidebar.registerScriptTab().then(({ tabLabel, tabPane }) => {
       tabLabel.innerText = 'EZRoads Mod🅱️';
-      tabLabel.title = 'Easily Update Roads';
+      tabLabel.title = 'EZRoads Mod🅱️';
+      tabLabel.dataset.scriptName = GM_info.script.name; 
 
       injectEZPanelStyles();
 
