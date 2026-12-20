@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         WME EZRoad Mod Beta
 // @namespace    https://greasyfork.org/users/1087400
-// @version      2.7.8.2
+// @version      2.7.8.3
 // @description  Easily update roads
 // @author       https://greasyfork.org/en/users/1087400-kid4rm90s
 // @include 	   /^https:\/\/(www|beta)\.waze\.com\/(?!user\/)(.{2,6}\/)?editor.*$/
@@ -30,13 +30,10 @@
 
 (function main() {
   ('use strict');
-  const updateMessage = `<strong>Version 2.7.8.2 - 2026-12-06:</strong><br>
-   - Migrated to WME SDK <code>mode: 'async'</code> across all SDK modules ahead of WME's async store transition.<br>
-    - Motorbike-only restriction now applies to all selected segments (instead of only the first), preserves restriction <code>timeFrames</code>, and awaits completion in Quick Update.<br>
-    - Added safe autosave &amp; edit-permission guards across write paths, fixed geometry tooltip rounding, fixed HRCS max lock cap, and optimized segment length/connection checks.<br><br>
-    - Redesigned the sidebar panel into a 3-tab layout (<b>Roads</b> / <b>Options</b> / <b>Presets</b>) using native WME CSS theme tokens for full Light &amp; Dark mode compatibility.<br>
-    - Added collapsible option cards with live active/total badges, persisted tab &amp; collapse state, crimson header, and fixed checkbox label double-firing.<br>
-    - Fixed an error when toggling U-turns on segments with one endpoint outside the viewport.<br><br>
+  const updateMessage = `<strong>Version 2.7.8.3 - 2026-12-20:</strong><br>
+   - Added <b>Remember last surface type (Beta)</b> option (default off) for WME Beta's new Surface type control (compact chips and non-compact dropdown), gated to <code>beta.waze.com</code>.<br>
+   - Auto-applies the remembered surface type on Quick Update Segment (button or shortcut), road-type chip clicks, and Auto-apply to new segments (excluding Walking Trail, Pedestrian Boardwalk, and Stairway) via DOM without conflicting with the Unpaved flag.<br>
+   - Added a theme-aware <code>Auto: &lt;Surface&gt;</code> badge and dashed chip/option highlight in the edit panel so the remembered surface type stays visibly clear.<br><br>
 `;
   const scriptName = GM_info.script.name;
   const scriptVersion = GM_info.script.version;
@@ -48,6 +45,29 @@
   // Set true while an Auto-apply-to-new-segments pass is running. When set, every
   // autosave path in the script is suppressed, so auto-applied edits stay unsaved.
   let _autoApplyInProgress = false;
+
+  // WME Beta surface type support (DOM-only until WME SDK exposes surface writes).
+  const isBeta = window.location.hostname === 'beta.waze.com';
+  const SURFACE_TYPES = {
+    1: 'Paved',
+    2: 'Asphalt',
+    3: 'Concrete',
+    4: 'Chipseal',
+    5: 'Brick',
+    6: 'Sett',
+    7: 'Cobblestone',
+    8: 'Unpaved',
+    9: 'Gravel',
+    10: 'Dirt',
+    11: 'Sand',
+  };
+  // Excluded: Footpath / Walking Trail (5), Pedestrianised Area / Boardwalk (10), Stairway (16)
+  const SURFACE_UNSUPPORTED_ROAD_TYPES = new Set([5, 10, 16]);
+  const isSurfaceTypeSupported = (roadType) =>
+    roadType != null && !SURFACE_UNSUPPORTED_ROAD_TYPES.has(Number(roadType));
+  const isValidSurfaceType = (value) =>
+    Number.isInteger(value) && Object.prototype.hasOwnProperty.call(SURFACE_TYPES, value);
+  let _applyingSurfaceType = false;
   
   const roadTypes = [
     { id: 1, name: 'Motorway', value: 3 },
@@ -107,6 +127,8 @@
     restrictExceptMotorbike: false,
     updateLanes: false,
     autoApplyToNewSegments: false,
+    rememberLastSurfaceType: false,
+    lastSurfaceType: null,
     sdkShortcuts: {},
   };
 
@@ -1188,8 +1210,8 @@
           newOpts.copySegmentAttributes = true;
           saveOptions(newOpts);
         }
-      } else if (optionKey !== 'autosave' && optionKey !== 'showSegmentLength' && optionKey !== 'checkGeometryIssues' && optionKey !== 'validateNodeConnection' && optionKey !== 'restrictExceptMotorbike' && optionKey !== 'autoApplyToNewSegments') {
-        // If any other checkbox (except autosave, showSegmentLength, checkGeometryIssues, validateNodeConnection, restrictExceptMotorbike, autoApplyToNewSegments) is checked, uncheck copySegmentAttributes
+      } else if (optionKey !== 'autosave' && optionKey !== 'showSegmentLength' && optionKey !== 'checkGeometryIssues' && optionKey !== 'validateNodeConnection' && optionKey !== 'restrictExceptMotorbike' && optionKey !== 'autoApplyToNewSegments' && optionKey !== 'rememberLastSurfaceType') {
+        // If any other checkbox (except autosave, showSegmentLength, checkGeometryIssues, validateNodeConnection, restrictExceptMotorbike, autoApplyToNewSegments, rememberLastSurfaceType) is checked, uncheck copySegmentAttributes
         if (options[optionKey]) {
           $('#copySegmentAttributes').prop('checked', false);
           const newOpts = getOptions();
@@ -1224,6 +1246,298 @@
     }
     console.log(`[${scriptName}] [${featureName}] Toggled to: ${options[optionKey]}`);
   }
+
+  // ===== WME Beta Surface Type Helpers (DOM-only, gated by isBeta) =====
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+  function updateSurfaceTypeVisuals() {
+    if (!isBeta) return;
+    const surfaceControl = document.querySelector('#edit-panel [data-testid="segment-surface-control"]');
+    if (!surfaceControl) return;
+
+    const options = getOptions();
+    const activeSurface =
+      options.rememberLastSurfaceType && isValidSurfaceType(options.lastSurfaceType)
+        ? options.lastSurfaceType
+        : null;
+
+    surfaceControl.querySelectorAll('.ezroad-surface-remembered').forEach((el) => {
+      el.classList.remove('ezroad-surface-remembered');
+    });
+
+    // Clear previous non-compact shadow-DOM option highlights
+    surfaceControl.querySelectorAll('wz-select[data-testid="segment-surface-select"] wz-option').forEach((opt) => {
+      const menuItem = opt.shadowRoot?.querySelector('.wz-menu-item');
+      if (menuItem && menuItem.dataset.ezroadRemembered === 'true') {
+        menuItem.style.boxShadow = menuItem.dataset.ezroadOrigBoxShadow || '';
+        menuItem.style.fontWeight = menuItem.dataset.ezroadOrigFontWeight || '';
+        delete menuItem.dataset.ezroadRemembered;
+        delete menuItem.dataset.ezroadOrigBoxShadow;
+        delete menuItem.dataset.ezroadOrigFontWeight;
+      }
+    });
+
+    const labelRow =
+      surfaceControl.querySelector('[data-testid="segment-surface-info"]')?.parentElement ||
+      surfaceControl.firstElementChild;
+    let badge = surfaceControl.querySelector('#ezroad-last-surface-badge');
+
+    if (activeSurface === null) {
+      if (badge) badge.style.display = 'none';
+      return;
+    }
+
+    const surfaceLabel = SURFACE_TYPES[activeSurface];
+    if (labelRow) {
+      labelRow.classList.add('ezroad-surface-label-row');
+      if (!badge) {
+        badge = document.createElement('span');
+        badge.id = 'ezroad-last-surface-badge';
+        badge.className = 'ezroad-surface-badge';
+        labelRow.appendChild(badge);
+      }
+      badge.textContent = `Auto: ${surfaceLabel}`;
+      badge.title = `EZRoad remembered surface type: ${surfaceLabel} (applied on Quick Update, road-type chip click, or new segments)`;
+      badge.style.display = 'inline-flex';
+    }
+
+    const chipSelect = surfaceControl.querySelector('wz-chip-select');
+    if (chipSelect) {
+      const chip = chipSelect.querySelector(`wz-checkable-chip[value="${activeSurface}"]`);
+      if (chip) chip.classList.add('ezroad-surface-remembered');
+    }
+
+    const selectEl = surfaceControl.querySelector('wz-select[data-testid="segment-surface-select"]');
+    if (selectEl) {
+      const optionEl = selectEl.querySelector(`wz-option[value="${activeSurface}"]`);
+      if (optionEl) {
+        optionEl.classList.add('ezroad-surface-remembered');
+        const menuItem = optionEl.shadowRoot?.querySelector('.wz-menu-item');
+        if (menuItem) {
+          if (menuItem.dataset.ezroadRemembered !== 'true') {
+            menuItem.dataset.ezroadOrigBoxShadow = menuItem.style.boxShadow || '';
+            menuItem.dataset.ezroadOrigFontWeight = menuItem.style.fontWeight || '';
+          }
+          menuItem.dataset.ezroadRemembered = 'true';
+          menuItem.style.boxShadow = 'inset 3px 0 0 var(--primary, #0073e6)';
+          menuItem.style.fontWeight = '700';
+        }
+      }
+    }
+  }
+
+  function saveLastSurfaceType(surfaceValue) {
+    if (!isBeta || !isValidSurfaceType(surfaceValue)) return;
+    const options = getOptions();
+    if (!options.rememberLastSurfaceType) return;
+    if (options.lastSurfaceType !== surfaceValue) {
+      options.lastSurfaceType = surfaceValue;
+      saveOptions(options);
+      log(`[SurfaceType] Remembered last surface type: ${SURFACE_TYPES[surfaceValue]} (${surfaceValue})`);
+    }
+    updateSurfaceTypeVisuals();
+  }
+
+  function addSurfaceTypeListeners() {
+    if (!isBeta) return;
+    const surfaceControl = document.querySelector('#edit-panel [data-testid="segment-surface-control"]');
+    if (!surfaceControl) return;
+
+    // Compact mode: wz-checkable-chip items inside wz-chip-select
+    const chipSelect = surfaceControl.querySelector('wz-chip-select');
+    if (chipSelect) {
+      chipSelect.querySelectorAll('wz-checkable-chip[value]').forEach((chip) => {
+        if (chip._ezroadmod_surface_listener) return;
+        chip._ezroadmod_surface_listener = true;
+        chip.addEventListener('click', (e) => {
+          if (_applyingSurfaceType || !e.isTrusted) return;
+          const surfaceValue = parseInt(chip.getAttribute('value'), 10);
+          saveLastSurfaceType(surfaceValue);
+        });
+      });
+    }
+
+    // Non-compact mode: wz-select dropdown + wz-option items
+    const selectEl = surfaceControl.querySelector('wz-select[data-testid="segment-surface-select"]');
+    if (selectEl) {
+      selectEl.querySelectorAll('wz-option[value]').forEach((opt) => {
+        if (opt._ezroadmod_surface_listener) return;
+        opt._ezroadmod_surface_listener = true;
+        opt.addEventListener('click', (e) => {
+          if (_applyingSurfaceType || !e.isTrusted) return;
+          const surfaceValue = parseInt(opt.getAttribute('value'), 10);
+          saveLastSurfaceType(surfaceValue);
+        });
+      });
+
+      if (!selectEl._ezroadmod_surface_listener) {
+        selectEl._ezroadmod_surface_listener = true;
+        selectEl.addEventListener('click', () => {
+          requestAnimationFrame(updateSurfaceTypeVisuals);
+        });
+        selectEl.addEventListener('change', (e) => {
+          // Do not check e.isTrusted here because Stencil emits custom change events.
+          if (_applyingSurfaceType) return;
+          const rawVal =
+            e.detail?.value ??
+            selectEl.getAttribute('value') ??
+            selectEl.getAttribute('data-selected-value');
+          const surfaceValue = parseInt(rawVal, 10);
+          saveLastSurfaceType(surfaceValue);
+        });
+      }
+    }
+
+    updateSurfaceTypeVisuals();
+  }
+
+  function waitForSurfaceControl(timeoutMs = 600) {
+    const existing = document.querySelector('#edit-panel [data-testid="segment-surface-control"]');
+    if (existing) return Promise.resolve(existing);
+
+    return new Promise((resolve) => {
+      let settled = false;
+      let unsub = null;
+      let pollId = null;
+      let timerId = null;
+
+      const finish = (el) => {
+        if (settled) return;
+        settled = true;
+        if (typeof unsub === 'function') {
+          try { unsub(); } catch (e) {}
+        }
+        if (pollId) clearInterval(pollId);
+        if (timerId) clearTimeout(timerId);
+        resolve(el || null);
+      };
+
+      const checkNow = () => {
+        const el = document.querySelector('#edit-panel [data-testid="segment-surface-control"]');
+        if (el) finish(el);
+      };
+
+      try {
+        unsub = wmeSDK.Events.on({
+          eventName: 'wme-feature-editor-opened',
+          eventHandler: ({ featureType } = {}) => {
+            if (featureType === 'segment') {
+              requestAnimationFrame(checkNow);
+            }
+          },
+        });
+      } catch (e) {}
+
+      pollId = setInterval(checkNow, 50);
+      timerId = setTimeout(
+        () => finish(document.querySelector('#edit-panel [data-testid="segment-surface-control"]')),
+        timeoutMs
+      );
+    });
+  }
+
+  async function applySurfaceTypeDOM(targetValue) {
+    if (!isBeta || !isValidSurfaceType(targetValue)) return 'skipped';
+
+    const initialControl = await waitForSurfaceControl(600);
+    if (!initialControl) {
+      log(`[SurfaceType] Surface control not found in edit panel; skipping (${SURFACE_TYPES[targetValue]}).`);
+      return 'skipped';
+    }
+
+    const getControl = () => document.querySelector('#edit-panel [data-testid="segment-surface-control"]');
+    const readSelectValue = (sel) =>
+      parseInt(sel.getAttribute('data-selected-value') ?? sel.getAttribute('value'), 10);
+    const isChipChecked = (chip) =>
+      Boolean(chip && chip.hasAttribute('checked') && chip.getAttribute('checked') !== 'false');
+
+    const isApplied = () => {
+      const ctrl = getControl();
+      if (!ctrl) return false;
+      const cs = ctrl.querySelector('wz-chip-select');
+      if (cs) {
+        return isChipChecked(cs.querySelector(`wz-checkable-chip[value="${targetValue}"]`));
+      }
+      const sel = ctrl.querySelector('wz-select[data-testid="segment-surface-select"]');
+      if (sel) {
+        return readSelectValue(sel) === targetValue;
+      }
+      return false;
+    };
+
+    const waitUntilApplied = async (maxWaitMs = 150) => {
+      const start = Date.now();
+      while (Date.now() - start < maxWaitMs) {
+        if (isApplied()) return true;
+        await sleep(25);
+      }
+      return isApplied();
+    };
+
+    let result = 'skipped';
+    _applyingSurfaceType = true;
+    try {
+      const chipSelect = initialControl.querySelector('wz-chip-select');
+      const selectEl = initialControl.querySelector('wz-select[data-testid="segment-surface-select"]');
+
+      if (chipSelect) {
+        const chip = chipSelect.querySelector(`wz-checkable-chip[value="${targetValue}"]`);
+        if (!chip) {
+          log(`[SurfaceType] Compact chip value=${targetValue} not found.`);
+          return 'skipped';
+        }
+        if (isChipChecked(chip)) {
+          result = 'already';
+        } else {
+          chip.click();
+          if (!(await waitUntilApplied(80))) {
+            const innerChip = chip.shadowRoot?.querySelector('.wz-chip');
+            if (innerChip) {
+              innerChip.click();
+              await waitUntilApplied(120);
+            }
+          }
+          result = isApplied() ? 'updated' : 'skipped';
+        }
+      } else if (selectEl) {
+        if (readSelectValue(selectEl) === targetValue) {
+          result = 'already';
+        } else {
+          const optionEl = selectEl.querySelector(`wz-option[value="${targetValue}"]`);
+          if (!optionEl) {
+            log(`[SurfaceType] Select option value=${targetValue} not found.`);
+            return 'skipped';
+          }
+          optionEl.click();
+          if (!(await waitUntilApplied(80))) {
+            const selectBox = selectEl.shadowRoot?.querySelector('.select-box');
+            if (selectBox) {
+              selectBox.click();
+              await sleep(30);
+              optionEl.click();
+              if (!(await waitUntilApplied(120))) {
+                selectBox.click();
+              }
+            }
+          }
+          result = isApplied() ? 'updated' : 'skipped';
+        }
+      }
+    } catch (e) {
+      log(`[SurfaceType] Error applying surface type ${SURFACE_TYPES[targetValue]}: ${e.message || e}`);
+      result = 'skipped';
+    } finally {
+      _applyingSurfaceType = false;
+    }
+
+    if (result === 'updated') {
+      await sleep(50);
+    }
+    addSurfaceTypeListeners();
+    log(`[SurfaceType] Apply ${SURFACE_TYPES[targetValue]} (${targetValue}) -> ${result}`);
+    return result;
+  }
+  // ===== End WME Beta Surface Type Helpers =====
   
   
   const WME_EZRoads_Mod_bootstrap = async () => {
@@ -1355,6 +1669,33 @@
       childList: true,
       subtree: true,
     });
+
+    // WME Beta surface type listeners driven by SDK wme-feature-editor-opened event
+    if (isBeta) {
+      const attachSurfaceListeners = () => {
+        addSurfaceTypeListeners();
+        requestAnimationFrame(addSurfaceTypeListeners);
+        // Covers minor render delay after wme-feature-editor-opened fires
+        setTimeout(addSurfaceTypeListeners, 150);
+      };
+
+      wmeSDK.Events.on({
+        eventName: 'wme-feature-editor-opened',
+        eventHandler: ({ featureType } = {}) => {
+          if (featureType !== 'segment') return;
+          attachSurfaceListeners();
+        },
+      });
+
+      // Re-attach if user switches compact <-> non-compact mode while a segment stays selected
+      wmeSDK.Events.on({
+        eventName: 'wme-user-settings-changed',
+        eventHandler: () => setTimeout(addSurfaceTypeListeners, 150),
+      });
+
+      // Cover permalink loads where a segment editor is already open at init
+      attachSurfaceListeners();
+    }
 
     constructSettings();
 
@@ -4156,9 +4497,16 @@
     let updatedLockLevel = false;
     let updatedSpeedLimit = false;
     let updatedPaved = false;
+    let updatedSurface = false;
     let updatedCityName = false;
     let updatedSegmentName = false;
     let updatedUTurn = false;
+    const targetSurfaceType =
+      isBeta && options.rememberLastSurfaceType && isValidSurfaceType(options.lastSurfaceType)
+        ? options.lastSurfaceType
+        : null;
+    const shouldApplySurface = targetSurfaceType !== null;
+    let hasSurfaceEligibleSegment = false;
 
     // If copySegmentAttributes is checked, copy all attributes from a connected segment
     if (options.copySegmentAttributes && !window.suppressCopySegmentAttributes) {
@@ -4484,29 +4832,34 @@
         // --- Unpaved/Paved ---
         try {
           const effectiveRoadType = options.roadType || seg.roadType;
-          const isPedestrian = isNonDrivableType(effectiveRoadType);
-          let unpavedValue = false;
-          let statusMessage = '';
-          if (isPedestrian) {
-            unpavedValue = false;
-            statusMessage = 'Paved (pedestrian type)';
-          } else if (options.unpaved) {
-            unpavedValue = true;
-            statusMessage = 'Unpaved';
+          if (shouldApplySurface && isSurfaceTypeSupported(effectiveRoadType)) {
+            hasSurfaceEligibleSegment = true;
+            log(`Deferring surface update to remembered beta surface type: ${SURFACE_TYPES[targetSurfaceType]} (${targetSurfaceType})`);
           } else {
-            unpavedValue = false;
-            statusMessage = 'Paved';
+            const isPedestrian = isNonDrivableType(effectiveRoadType);
+            let unpavedValue = false;
+            let statusMessage = '';
+            if (isPedestrian) {
+              unpavedValue = false;
+              statusMessage = 'Paved (pedestrian type)';
+            } else if (options.unpaved) {
+              unpavedValue = true;
+              statusMessage = 'Unpaved';
+            } else {
+              unpavedValue = false;
+              statusMessage = 'Paved';
+            }
+            const currentUnpaved = seg.flagAttributes?.unpaved === true;
+            if (!isPedestrian && currentUnpaved !== unpavedValue) {
+              updateObj.flagAttributes = { unpaved: unpavedValue };
+              hasUpdates = true;
+              log(`Updated unpaved status via SDK: ${statusMessage} (unpaved=${unpavedValue})`);
+            } else if (!isPedestrian && currentUnpaved === unpavedValue) {
+              log(`Unpaved status already matches: ${statusMessage} — skipping SDK call`);
+            }
+            alertMessageParts.push(`Paved Status: <b>${statusMessage}</b>`);
+            updatedPaved = true;
           }
-          const currentUnpaved = seg.flagAttributes?.unpaved === true;
-          if (!isPedestrian && currentUnpaved !== unpavedValue) {
-            updateObj.flagAttributes = { unpaved: unpavedValue };
-            hasUpdates = true;
-            log(`Updated unpaved status via SDK: ${statusMessage} (unpaved=${unpavedValue})`);
-          } else if (!isPedestrian && currentUnpaved === unpavedValue) {
-            log(`Unpaved status already matches: ${statusMessage} — skipping SDK call`);
-          }
-          alertMessageParts.push(`Paved Status: <b>${statusMessage}</b>`);
-          updatedPaved = true;
         } catch (e) {
           log('Error updating unpaved status via SDK: ' + e);
           if (WazeToastr?.Alerts) {
@@ -5183,6 +5536,7 @@
       if (updatedLockLevel) updatedFeatures.push(alertMessageParts.find((part) => part.startsWith('Lock Level')));
       if (updatedSpeedLimit) updatedFeatures.push(alertMessageParts.find((part) => part.startsWith('Speed Limit')));
       if (updatedPaved) updatedFeatures.push(alertMessageParts.find((part) => part.startsWith('Paved')));
+      if (updatedSurface) updatedFeatures.push(alertMessageParts.find((part) => part.startsWith('Surface Type')));
       if (updatedUTurn) updatedFeatures.push(alertMessageParts.find((part) => part.startsWith('U-Turn')));
       const message = updatedFeatures.filter(Boolean).join(', ');
       if (message) {
@@ -5194,13 +5548,36 @@
       }
     };
 
+    let didReselect = false;
+    if (shouldApplySurface && hasSurfaceEligibleSegment) {
+      const selectionChanged =
+        finalIds.length !== selection.ids.length ||
+        finalIds.some((fid, idx) => fid !== selection.ids[idx]);
+      if (selectionChanged && finalIds.length > 0) {
+        try {
+          await wmeSDK.Editing.setSelection({ selection: { ids: finalIds, objectType: 'segment' } });
+          didReselect = true;
+        } catch (e) {
+          log(`Reselect before surface apply skipped: ${e.message || e}`);
+        }
+      }
+      const surfaceResult = await applySurfaceTypeDOM(targetSurfaceType);
+      if (surfaceResult === 'updated') {
+        alertMessageParts.push(`Surface Type: <b>${SURFACE_TYPES[targetSurfaceType]}</b>`);
+        updatedSurface = true;
+      } else if (surfaceResult === 'already') {
+        alertMessageParts.push(`Surface Type: <b>${SURFACE_TYPES[targetSurfaceType]} exists. Skipping update.</b>`);
+        updatedSurface = true;
+      }
+    }
+
     if (options.autosave && !_autoApplyInProgress) {
       await safeAutosave('Quick Update');
     }
     showAlert();
 
     // Refresh UI with updated status by reselecting the segments
-    if (finalIds && finalIds.length > 0) {
+    if (!didReselect && finalIds && finalIds.length > 0) {
       try {
         await wmeSDK.Editing.setSelection({ selection: { ids: finalIds, objectType: 'segment' } });
       } catch (e) {
@@ -5364,6 +5741,17 @@
         key: 'validateNodeConnection',
         tooltip: 'Checks if a segment\'s A or B node is disconnected (no other segments attached) but is within the threshold distance of another segment\'s geometry. Displays a warning icon at flagged nodes.',
       },
+      ...(isBeta
+        ? [
+            {
+              id: 'rememberLastSurfaceType',
+              text: 'Remember last surface type (Beta)',
+              key: 'rememberLastSurfaceType',
+              tooltip:
+                'Remembers the last clicked surface type in WME Beta and applies it on Quick Update Segment (button or shortcut), road-type chip clicks, and Auto-apply to new segments.',
+            },
+          ]
+        : []),
     ];
 
     // Helper function to create road type rows
@@ -5416,7 +5804,8 @@
         option.key !== 'validateNodeConnection' &&
         option.key !== 'restrictExceptMotorbike' &&
         option.key !== 'updateLanes' &&
-        option.key !== 'autoApplyToNewSegments'
+        option.key !== 'autoApplyToNewSegments' &&
+        option.key !== 'rememberLastSurfaceType'
           ? 'ezroadsmod-other-checkbox'
           : '';
       const attrClass = option.key === 'copySegmentAttributes' ? 'ezroadsmod-attr-checkbox' : '';
@@ -5458,7 +5847,8 @@
           option.key !== 'validateNodeConnection' &&
           option.key !== 'restrictExceptMotorbike' &&
           option.key !== 'updateLanes' &&
-          option.key !== 'autoApplyToNewSegments'
+          option.key !== 'autoApplyToNewSegments' &&
+          option.key !== 'rememberLastSurfaceType'
         ) {
           if (checked) {
             $('#copySegmentAttributes').prop('checked', false);
@@ -5479,6 +5869,9 @@
 
         if (option.key === 'showSegmentLength' || option.key === 'checkGeometryIssues' || option.key === 'validateNodeConnection' || option.key === 'copySegmentAttributes') {
           handleSegmentLengthToggle();
+        }
+        if (option.key === 'rememberLastSurfaceType' && isBeta) {
+          updateSurfaceTypeVisuals();
         }
 
         if (typeof onStateChanged === 'function') {
@@ -5949,15 +6342,54 @@
         [wz-theme="dark"] #ezroad-uturns-allow-btn {
           --wz-button-background-color: var(--always_dark_surface_default) !important;
         }
+        /* Edit-panel Beta surface type indicator (remembered auto-apply surface) */
+        .ezroad-surface-label-row {
+          display: flex;
+          align-items: center;
+          flex-wrap: wrap;
+          gap: 4px;
+        }
+        .ezroad-surface-badge {
+          display: inline-flex;
+          align-items: center;
+          margin-left: auto;
+          padding: 1px 6px;
+          border-radius: 10px;
+          background: var(--primary, #0073e6);
+          color: var(--on_primary, #fff);
+          font-size: 9.5px;
+          font-weight: 600;
+          line-height: 1.3;
+          white-space: nowrap;
+        }
+        [data-testid="segment-surface-control"] wz-checkable-chip.ezroad-surface-remembered {
+          position: relative;
+          outline: 2px dashed var(--primary, #0073e6);
+          outline-offset: 1px;
+          border-radius: 8px;
+        }
+        [data-testid="segment-surface-control"] wz-checkable-chip.ezroad-surface-remembered::after {
+          content: '';
+          position: absolute;
+          top: -3px;
+          right: -3px;
+          width: 7px;
+          height: 7px;
+          border-radius: 50%;
+          background: var(--primary, #0073e6);
+          border: 1px solid var(--background_default, #fff);
+          pointer-events: none;
+          z-index: 2;
+        }
       `;
       (document.head || document.documentElement).appendChild(styleEl);
     };
 
     // -- Set up the tab for the script (Mode B: 3-tab layout — Roads / Options / Presets)
     wmeSDK.Sidebar.registerScriptTab().then(({ tabLabel, tabPane }) => {
-      tabLabel.innerText = 'EZRoads Mod🅱️';
-      tabLabel.title = 'EZRoads Mod🅱️';
-      tabLabel.dataset.scriptName = GM_info.script.name; 
+      const isBetabuild = /beta/i.test(scriptName);
+      tabLabel.textContent = isBetabuild ? 'EZRoads Mod🅱️' : 'EZRoads Mod';
+      tabLabel.title = `${scriptName} v${scriptVersion}`;
 
       injectEZPanelStyles();
 
@@ -5967,7 +6399,7 @@
       // --- 1. House Crimson Header ---
       const quickUpdateCombo = getOptions().sdkShortcuts?.QuickUpdate?.combo || null;
       const header = $(`<div class="wme-header">
-        <a class="wme-header-title" href="${forumURL}" target="_blank" rel="noopener noreferrer">EZRoads Mod Beta</a>
+        <a class="wme-header-title" href="${forumURL}" target="_blank" rel="noopener noreferrer">${scriptName}</a>
         <span class="wme-header-version">v${scriptVersion}</span>
       </div>
       <div class="wme-ez-keybind-bar" title="Configure shortcuts in WME Settings → Keyboard Shortcuts">
@@ -6095,7 +6527,7 @@
         {
           storageKey: 'grp_workflow',
           title: 'Workflow & Edit Panel',
-          keys: ['autosave', 'autoApplyToNewSegments', 'updateLanes'],
+          keys: ['autosave', 'autoApplyToNewSegments', 'updateLanes', ...(isBeta ? ['rememberLastSurfaceType'] : [])],
         },
       ];
 
@@ -6417,6 +6849,11 @@
 
   /*
 Changelog
+<strong>Version 2.7.8.3 - 2026-12-20:</strong><br>
+    - Added "Remember last surface type (Beta)" option (default off) in Workflow &amp; Edit Panel, gated strictly to <code>beta.waze.com</code> (hidden on production).<br>
+    - Uses SDK event <code>wme-feature-editor-opened</code> (plus <code>wme-user-settings-changed</code> for compact/non-compact mode switches) to attach listeners to both compact surface chips and non-compact surface dropdown options.<br>
+    - Auto-applies the remembered surface type via DOM on Quick Update Segment (button or shortcut), road-type chip clicks, and Auto-apply to new segments for all segment types except Walking Trail (5), Pedestrianised Area / Boardwalk (10), and Stairway (16), skipping the SDK <code>flagAttributes.unpaved</code> write when active so WME Beta cleanly replaces the previous surface.<br>
+    - Added a theme-aware <code>Auto: &lt;Surface&gt;</code> label badge and dashed highlight + indicator dot on the remembered chip/option.<br>
 <strong>Version 2.7.8.2 - 2026-12-06:</strong><br>
     - Redesigned the sidebar panel into a 3-tab layout (Roads / Options / Presets) with a crimson house header, keybind status strip, and 3px cyan accent bars.<br>
     - Consolidated all panel CSS into a single id-guarded stylesheet (#wme-ez-panel-styles) using verified WME CSS variables (--background_default, --surface_default, --content_p1/p2/p3, --primary, --hairline) for seamless Light &amp; Dark mode support; also themed the edit-panel lane buttons and node U-turn panel.<br>
